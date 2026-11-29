@@ -29,6 +29,11 @@ const {
     DEFAULT_FEEDBACK,
     ensureBuiltinFeedbackPresets,
 } = await import('../src/builtin-prompts.js');
+const {
+    parseComparisonReport,
+    resolveBlindPass,
+    combineCrossPassResults,
+} = await import('../src/ai-analyzer.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -308,6 +313,38 @@ test('legacy settings migrate cleanly to unified scope and seed isolated dual-mo
     });
     assert.ok(composedFeedback(mockSettings, { preset: null, character: null }, 'unified').text.includes('不要写错主角名字'));
     assert.ok(composedFeedback(mockSettings, { preset: null, character: null }, 'dual').text.includes('不要写错主角名字'));
+});
+
+console.log('\n7) Anti-Position-Bias Blind & Cross-Pass Judge Tests');
+test('resolveBlindPass remaps swapped 甲/乙 accurately without collision', () => {
+    const raw = `<verdict>\nwinner: 甲\nscore_a: 8.2\nscore_b: 6.7\nreason_one_line: 稿件甲人物更自然，稿件乙台词太像辩论。\n</verdict>\n## 评析\n【稿件甲】更胜一筹，【稿件乙】略显做作。\n<next_advice>给稿件甲再删去结尾总结。</next_advice>`;
+    const parsed = parseComparisonReport(raw);
+    const resolved = resolveBlindPass(parsed, { swapped: true, baseLabel: '初稿 v1', targetLabel: '第 2 版' });
+    assert.equal(resolved.realWinner, 'target');
+    assert.equal(resolved.baseScore, 6.7);
+    assert.equal(resolved.targetScore, 8.2);
+    assert.ok(resolved.displayMarkdown.includes('【第 2 版】更胜一筹，【初稿 v1】略显做作'));
+    assert.ok(!resolved.displayMarkdown.includes('稿件甲'));
+});
+
+test('combineCrossPassResults catches position bias when judge always praises right side', () => {
+    const p1Raw = `<verdict>\nwinner: 乙\nscore_a: 6.5\nscore_b: 8.0\nreason_one_line: 稿件乙更好\n</verdict>\n内容1`;
+    const p2Raw = `<verdict>\nwinner: 乙\nscore_a: 6.5\nscore_b: 8.0\nreason_one_line: 稿件乙更好\n</verdict>\n内容2`;
+    const p1 = resolveBlindPass(parseComparisonReport(p1Raw), { swapped: false, baseLabel: '初稿', targetLabel: '二版' });
+    const p2 = resolveBlindPass(parseComparisonReport(p2Raw), { swapped: true, baseLabel: '初稿', targetLabel: '二版' });
+    const biased = combineCrossPassResults(p1, p2, { baseLabel: '初稿', targetLabel: '二版' });
+    assert.equal(biased.positionBiasDetected, true);
+    assert.equal(biased.finalWinner, 'TIE');
+    assert.equal(biased.baseAvg, 7.25);
+    assert.equal(biased.targetAvg, 7.25);
+
+    // Now test genuine consistent win for 初稿 even when swapped
+    const g1 = resolveBlindPass(parseComparisonReport(`<verdict>\nwinner: 甲\nscore_a: 8.4\nscore_b: 6.8\n</verdict>\nA好`), { swapped: false, baseLabel: '初稿', targetLabel: '二版' });
+    const g2 = resolveBlindPass(parseComparisonReport(`<verdict>\nwinner: 乙\nscore_a: 6.6\nscore_b: 8.2\n</verdict>\nB好`), { swapped: true, baseLabel: '初稿', targetLabel: '二版' });
+    const consistent = combineCrossPassResults(g1, g2, { baseLabel: '初稿', targetLabel: '二版' });
+    assert.equal(consistent.positionBiasDetected, false);
+    assert.equal(consistent.consistent, true);
+    assert.equal(consistent.finalWinner, 'base');
 });
 
 console.log(`\nAll ${passed} tests passed!`);

@@ -492,15 +492,25 @@ function renderWorkbenchMarkup() {
             <div class="rw-card">
               <div class="rw-card-head">
                 <div>
-                  <div class="rw-card-title">AI 深度对比评析</div>
-                  <div class="rw-card-desc">让 AI 精读两版正文与字级变动，客观评判改得好的地方、漏改/改坏的问题，并给出下轮微调与提示词改进线索。</div>
+                  <div class="rw-card-title">AI 深度对比评析（反位置偏见盲审）</div>
+                  <div class="rw-card-desc">默认隐藏初稿/新版身份并随机打乱甲乙顺序，彻底杜绝 AI“无脑夸右边”的位置偏差；也支持双轮交换交叉验证或明牌核查修改意见。</div>
                 </div>
                 <span class="rw-pill rw-pill-info" id="rw_diff_ai_model_pill">分析模型</span>
               </div>
 
-              <div class="rw-field">
-                <label for="rw_diff_ai_focus">本次评测侧重点（可选）</label>
-                <input type="text" id="rw_diff_ai_focus" class="rw-input" placeholder="例如：重点看人物台词是否自然、有没有过度描写细节、是否媚主角…" />
+              <div class="rw-grid-2">
+                <div class="rw-field">
+                  <label for="rw_diff_ai_mode">评委评审模式</label>
+                  <select id="rw_diff_ai_mode" class="rw-select">
+                    <option value="blind">匿名随机盲评（推荐 · 隐藏版本身份并随机排布甲乙顺序）</option>
+                    <option value="cross_blind">双轮交换交叉盲评（最严 · 正反互换跑 2 次，直接消除位置偏见并算均分）</option>
+                    <option value="audit">修改意见落实核查（明牌对比，专门核对漏改与改坏处）</option>
+                  </select>
+                </div>
+                <div class="rw-field">
+                  <label for="rw_diff_ai_focus">本次评测侧重点（可选）</label>
+                  <input type="text" id="rw_diff_ai_focus" class="rw-input" placeholder="例如：重点看人物台词是否自然、有没有过度描写细节、是否媚主角…" />
+                </div>
               </div>
 
               <div class="rw-row">
@@ -1229,8 +1239,10 @@ export function createWorkbenchUI({
         try {
             const diffResult = diffState.lastDiff || computeTextDiff(baseV.text, targetV.text, { stripAnalysis: diffState.stripAnalysis });
             const apiConfig = resolveAnalyzerConfig(getSettings());
+            const compareMode = q('rw_diff_ai_mode')?.value || 'blind';
             const res = await runAiVersionComparison({
                 apiConfig,
+                compareMode,
                 baseLabel: baseV.label,
                 baseText: diffResult.baseProse,
                 targetLabel: targetV.label,
@@ -1240,12 +1252,23 @@ export function createWorkbenchUI({
                 critiqueUsed: targetV.revision?.critique || '',
                 customFocus: q('rw_diff_ai_focus')?.value || '',
                 signal: diffState.aiAbort.signal,
+                onProgress: msg => {
+                    if (outEl) outEl.innerHTML = `<div class="rw-empty">${escapeHtml(msg)}</div>`;
+                },
             });
             diffState.lastReport = res;
             if (outEl) {
+                const winnerCls = res.positionBiasDetected
+                    ? 'rw-pill-danger'
+                    : (res.finalWinner === 'TIE' ? 'rw-pill-info' : 'rw-pill-accent');
+                const scoreBadge = (res.baseScore != null && res.targetScore != null)
+                    ? `<span class="rw-pill">${escapeHtml(baseV.shortLabel)} ${res.baseScore} 分 vs ${escapeHtml(targetV.shortLabel)} ${res.targetScore} 分</span>`
+                    : '';
                 outEl.innerHTML = `
                   <div class="rw-row" style="margin-bottom:8px;">
-                    <span class="rw-pill rw-pill-ok">分析完成 · ${escapeHtml(formatDuration(res.elapsedMs))}</span>
+                    <span class="rw-pill ${winnerCls}">裁决：${escapeHtml(res.winnerName)}</span>
+                    ${scoreBadge}
+                    <span class="rw-pill rw-pill-ok">${escapeHtml(res.blindOrderLabel || '评析完成')} · ${escapeHtml(formatDuration(res.elapsedMs))}</span>
                     <span class="rw-pill">${escapeHtml(res.modelLabel)}</span>
                   </div>
                   <div class="rw-md">${renderSimpleMarkdown(res.displayMarkdown)}</div>`;
