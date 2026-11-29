@@ -91,7 +91,7 @@ export function detectEcosystemCompat() {
     return { mvu, baibai, qqj, acu };
 }
 
-function collectMvuSummary(ctx, targetIndex, mvuBaseline = null) {
+function collectMvuSummary(ctx, targetIndex, mvuBaseline = null, maxChars = 0) {
     const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
     let statData = mvuBaseline?.stat_data;
     if (!statData) {
@@ -110,7 +110,7 @@ function collectMvuSummary(ctx, targetIndex, mvuBaseline = null) {
 
     try {
         const json = JSON.stringify(statData, null, 2);
-        return clipText(json, 2800);
+        return maxChars > 0 ? clipText(json, maxChars) : json;
     } catch {
         return '';
     }
@@ -138,7 +138,7 @@ function formatBaiBaiSnapshotCompact(snapshot, userName = '主角') {
     if (pFields.length) blocks.push(`[柏宝书·主角(${userName})]\n${pFields.join('；')}`);
 
     if (Array.isArray(snapshot.npcs) && snapshot.npcs.length) {
-        const npcs = snapshot.npcs.slice(0, 20).map(n => {
+        const npcs = snapshot.npcs.map(n => {
             const details = [];
             if (oneLine(n.relation)) details.push(`关系:${oneLine(n.relation)}`);
             if (n.affinityInner != null || n.affinityOuter != null) {
@@ -153,7 +153,7 @@ function formatBaiBaiSnapshotCompact(snapshot, userName = '主角') {
     }
 
     if (Array.isArray(snapshot.plans) && snapshot.plans.length) {
-        const open = snapshot.plans.filter(x => x?.status === 'open').slice(0, 12);
+        const open = snapshot.plans.filter(x => x?.status === 'open');
         if (open.length) {
             blocks.push(`[柏宝书·未了结伏笔与计划]\n${open.map(x => `- ${oneLine(x.content)}`).join('\n')}`);
         }
@@ -162,7 +162,7 @@ function formatBaiBaiSnapshotCompact(snapshot, userName = '主角') {
     return blocks.join('\n\n');
 }
 
-function formatDatabaseTablesCompact(tableJson, maxChars = 2400) {
+function formatDatabaseTablesCompact(tableJson, maxChars = 0) {
     if (!tableJson || typeof tableJson !== 'object') return '';
     const blocks = [];
     for (const [key, sheet] of Object.entries(tableJson)) {
@@ -171,7 +171,7 @@ function formatDatabaseTablesCompact(tableJson, maxChars = 2400) {
         const content = Array.isArray(sheet.content) ? sheet.content : [];
         if (!name || content.length <= 1) continue;
         const headers = Array.isArray(content[0]) ? content[0].slice(1) : [];
-        const rows = content.slice(1).slice(0, 15).map((row, idx) => {
+        const rows = content.slice(1).map((row, idx) => {
             const cells = [];
             const r = Array.isArray(row) ? row.slice(1) : [];
             for (let c = 0; c < Math.max(headers.length, r.length); c++) {
@@ -184,10 +184,11 @@ function formatDatabaseTablesCompact(tableJson, maxChars = 2400) {
         if (rows.length) blocks.push(`## ${name}\n${rows.join('\n')}`);
     }
     if (!blocks.length) return '';
-    return clipText(`[数据库·结构化表格]\n${blocks.join('\n\n')}`, maxChars);
+    const full = `[数据库·结构化表格]\n${blocks.join('\n\n')}`;
+    return maxChars > 0 ? clipText(full, maxChars) : full;
 }
 
-async function collectExternalMemorySummary(ctx, targetIndex) {
+async function collectExternalMemorySummary(ctx, targetIndex, maxChars = 0) {
     const sections = [];
     let excludeBaiBai = false;
     let excludeQqj = false;
@@ -206,8 +207,8 @@ async function collectExternalMemorySummary(ctx, targetIndex) {
             }
             if (!prequelText) prequelText = String(ctx?.extensionPrompts?.qqj_v3_prequel_context?.value || '').trim();
             if (!recallText) recallText = String(ctx?.extensionPrompts?.qqj_v3_recalled_context?.value || '').trim();
-            if (prequelText) sections.push(`[千千结·前情材料]\n${clipText(prequelText, 1800)}`);
-            if (recallText) sections.push(`[千千结·本轮召回与人物状态]\n${clipText(recallText, 2400)}`);
+            if (prequelText) sections.push(`[千千结·前情材料]\n${prequelText}`);
+            if (recallText) sections.push(`[千千结·本轮召回与人物状态]\n${recallText}`);
             if (prequelText || recallText) excludeQqj = true;
         }
     } catch { /* ignore qqj error */ }
@@ -220,12 +221,12 @@ async function collectExternalMemorySummary(ctx, targetIndex) {
                 const before = Number.isInteger(targetIndex) ? targetIndex : undefined;
                 const hist = before !== undefined ? bbs.getHistory({ before }) : bbs.getHistory();
                 const histText = String(hist?.relativeText || hist?.text || '').trim();
-                if (histText) parts.push(`[柏宝书·历史事件概览]\n${clipText(histText, 2200)}`);
+                if (histText) parts.push(`[柏宝书·历史事件概览]\n${histText}`);
             }
             const snapText = formatBaiBaiSnapshotCompact(bbs.getSnapshot(), ctx?.name1 || '主角');
             if (snapText) parts.push(snapText);
             const recall = String(ctx?.extensionPrompts?.baibai_book_vector_recall?.value || '').trim();
-            if (recall) parts.push(`[柏宝书·本轮向量召回]\n${clipText(recall, 1800)}`);
+            if (recall) parts.push(`[柏宝书·本轮向量召回]\n${recall}`);
             if (parts.length) {
                 sections.push(parts.join('\n\n'));
                 excludeBaiBai = true;
@@ -236,7 +237,7 @@ async function collectExternalMemorySummary(ctx, targetIndex) {
     const acu = globalThis.AutoCardUpdaterAPI;
     try {
         if (acu && typeof acu.exportTableAsJson === 'function') {
-            const tbl = formatDatabaseTablesCompact(acu.exportTableAsJson(), 2200);
+            const tbl = formatDatabaseTablesCompact(acu.exportTableAsJson(), 0);
             if (tbl) sections.push(tbl);
         }
     } catch { /* ignore database error */ }
@@ -248,19 +249,21 @@ async function collectExternalMemorySummary(ctx, targetIndex) {
             if (SKIP_EXT_KEYS.has(key)) continue;
             if (excludeBaiBai && BAIBAI_KEYS.has(key)) continue;
             if (excludeQqj && QQJ_KEYS.has(key)) continue;
-            sections.push(`[扩展槽:${key}]\n${clipText(entry.value.trim(), 1200)}`);
+            sections.push(`[扩展槽:${key}]\n${entry.value.trim()}`);
         }
     }
 
-    return clipText(sections.join('\n\n'), 6500);
+    const joined = sections.join('\n\n');
+    return maxChars > 0 ? clipText(joined, maxChars) : joined;
 }
 
-async function collectActiveWorldInfo(ctx, recentTexts = []) {
+async function collectActiveWorldInfo(ctx, recentTexts = [], maxChars = 0) {
     if (!ctx || typeof ctx.getWorldInfoPrompt !== 'function') return '';
     try {
         const chatForWI = recentTexts.length ? [...recentTexts].reverse() : [''];
         const fields = typeof ctx.getCharacterCardFields === 'function' ? ctx.getCharacterCardFields() : {};
-        const res = await ctx.getWorldInfoPrompt(chatForWI, 8192, true, {
+        const wiBudget = Math.max(16384, Number(ctx.maxContext) || 65536);
+        const res = await ctx.getWorldInfoPrompt(chatForWI, wiBudget, true, {
             personaDescription: fields?.persona || '',
             characterDescription: fields?.description || '',
             characterPersonality: fields?.personality || '',
@@ -281,7 +284,8 @@ async function collectActiveWorldInfo(ctx, recentTexts = []) {
                 for (const t of d?.entries ?? []) add(t);
             }
         }
-        return clipText(chunks.join('\n\n'), 4000);
+        const joined = chunks.join('\n\n');
+        return maxChars > 0 ? clipText(joined, maxChars) : joined;
     } catch {
         return '';
     }
@@ -295,21 +299,32 @@ export async function gatherCriticContext(ctx, {
     includeExternalMemory = true,
     includeMvuState = true,
     mvuBaseline = null,
-    maxHistoryChars = 8000,
+    maxInputChars = 0,
 } = {}) {
-    if (!ctx) return { charCard: '', worldInfo: '', externalMemory: '', mvuState: '', userInput: '', userInputName: 'User', historyText: '' };
+    if (!ctx) return { charCard: '', worldInfo: '', externalMemory: '', mvuState: '', userInput: '', userInputName: 'User', historyText: '', truncated: false };
+
+    const limit = Number.isFinite(Number(maxInputChars)) && Number(maxInputChars) > 0
+        ? Math.floor(Number(maxInputChars))
+        : 0;
+    // When maxInputChars === 0 (default), send full context without arbitrary truncation!
+    const capCard = limit > 0 ? Math.max(1200, Math.floor(limit * 0.12)) : 0;
+    const capWorld = limit > 0 ? Math.max(1600, Math.floor(limit * 0.22)) : 0;
+    const capMem = limit > 0 ? Math.max(2000, Math.floor(limit * 0.24)) : 0;
+    const capMvu = limit > 0 ? Math.max(1000, Math.floor(limit * 0.08)) : 0;
+    const capHist = limit > 0 ? Math.max(2000, Math.floor(limit * 0.34)) : 0;
 
     let charCard = '';
     if (includeCharCard && ctx.characterId != null && ctx.characters?.[ctx.characterId]) {
         const ch = ctx.characters[ctx.characterId];
         const parts = [];
         if (ch.name) parts.push(`角色名：${ch.name}`);
-        if (ch.description) parts.push(`角色描述：\n${clipText(ch.description, 2200)}`);
-        if (ch.personality) parts.push(`性格摘要：${clipText(ch.personality, 600)}`);
-        if (ch.scenario) parts.push(`场景背景：${clipText(ch.scenario, 800)}`);
+        if (ch.description) parts.push(`角色描述：\n${ch.description}`);
+        if (ch.personality) parts.push(`性格摘要：${ch.personality}`);
+        if (ch.scenario) parts.push(`场景背景：${ch.scenario}`);
         const persona = ctx.powerUserSettings?.persona_description || ctx.extensionPrompts?.['1_persona']?.value;
-        if (persona) parts.push(`玩家({{user}})设定：${clipText(persona, 800)}`);
-        charCard = parts.join('\n');
+        if (persona) parts.push(`玩家({{user}})设定：${persona}`);
+        const rawCard = parts.join('\n');
+        charCard = capCard > 0 ? clipText(rawCard, capCard) : rawCard;
     }
 
     const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
@@ -328,24 +343,32 @@ export async function gatherCriticContext(ctx, {
             if (!text) continue;
             scanTexts.push(text);
             const role = msg.is_user ? (msg.name || ctx.name1 || 'User') : (msg.name || ctx.name2 || 'Assistant');
-            historyLines.push(`【${role}】\n${clipText(text, 1600)}`);
+            historyLines.push(`【${role}】\n${text}`);
         }
     }
     if (turnInput.text) scanTexts.push(turnInput.text);
 
-    const historyText = clipText(historyLines.join('\n\n'), maxHistoryChars);
-    const worldInfo = includeWorldInfo ? await collectActiveWorldInfo(ctx, scanTexts) : '';
-    const externalMemory = includeExternalMemory ? await collectExternalMemorySummary(ctx, end) : '';
-    const mvuState = includeMvuState ? collectMvuSummary(ctx, targetIndex, mvuBaseline) : '';
+    const rawHistory = historyLines.join('\n\n');
+    const historyText = capHist > 0 && rawHistory.length > capHist
+        ? `…（较早前文已按预算裁剪，保留最近 ${capHist} 字）…\n${rawHistory.slice(rawHistory.length - capHist)}`
+        : rawHistory;
+    const worldInfo = includeWorldInfo ? await collectActiveWorldInfo(ctx, scanTexts, capWorld) : '';
+    const externalMemory = includeExternalMemory ? await collectExternalMemorySummary(ctx, end, capMem) : '';
+    const mvuState = includeMvuState ? collectMvuSummary(ctx, targetIndex, mvuBaseline, capMvu) : '';
 
     return {
         charCard,
         worldInfo,
         externalMemory,
         mvuState,
-        userInput: clipText(turnInput.text, 4000),
+        userInput: turnInput.text,
         userInputName: turnInput.name || ctx.name1 || 'User',
         historyText,
+        truncated: limit > 0 && (
+            charCard.includes('已截断') || worldInfo.includes('已截断')
+            || externalMemory.includes('已截断') || mvuState.includes('已截断')
+            || historyText.includes('已按预算裁剪')
+        ),
     };
 }
 
@@ -448,6 +471,38 @@ export function buildRewriteInstructionFromCritique({
     return out.trim();
 }
 
+export async function inspectCriticPayloadBudget({ draftText = '', targetIndex, baseFeedback = '', criticConfig } = {}) {
+    const ctx = getContext?.();
+    const bundle = await gatherCriticContext(ctx, {
+        targetIndex,
+        contextTurns: criticConfig?.contextTurns ?? 6,
+        includeCharCard: criticConfig?.includeCharCard !== false,
+        includeWorldInfo: criticConfig?.includeWorldInfo !== false,
+        includeExternalMemory: criticConfig?.includeExternalMemory !== false,
+        includeMvuState: criticConfig?.includeMvuState !== false,
+        maxInputChars: criticConfig?.maxInputChars ?? 0,
+    });
+    const cleanDraft = extractProse(draftText, { stripAnalysis: true }).prose;
+    const slots = [
+        { label: '角色卡与玩家人设', chars: bundle.charCard.length },
+        { label: '当前激活世界书', chars: bundle.worldInfo.length },
+        { label: '外部记忆（柏宝书/千千结/数据库）', chars: bundle.externalMemory.length },
+        { label: 'MVU 变量状态', chars: bundle.mvuState.length },
+        { label: '近期前文剧情', chars: bundle.historyText.length },
+        { label: '本轮玩家原始输入', chars: bundle.userInput.length },
+        { label: '生效审稿意见标准', chars: String(baseFeedback || '').length },
+        { label: '待审初稿正文', chars: cleanDraft.length },
+    ];
+    const totalChars = slots.reduce((sum, s) => sum + s.chars, 0);
+    return {
+        slots,
+        totalChars,
+        estTokens: Math.ceil(totalChars * 0.7),
+        truncated: bundle.truncated,
+        maxInputChars: Number(criticConfig?.maxInputChars) || 0,
+    };
+}
+
 export async function runCriticStage({
     draftText,
     targetIndex,
@@ -467,6 +522,7 @@ export async function runCriticStage({
         includeWorldInfo: criticConfig?.includeWorldInfo !== false,
         includeExternalMemory: criticConfig?.includeExternalMemory !== false,
         includeMvuState: criticConfig?.includeMvuState !== false,
+        maxInputChars: criticConfig?.maxInputChars ?? 0,
         mvuBaseline,
     });
 

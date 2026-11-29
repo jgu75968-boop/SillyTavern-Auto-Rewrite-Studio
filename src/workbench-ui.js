@@ -36,7 +36,7 @@ import {
     checkRemoteUpdate,
     triggerStExtensionUpdate,
 } from './updater.js';
-import { detectEcosystemCompat } from './critic-engine.js';
+import { detectEcosystemCompat, inspectCriticPayloadBudget } from './critic-engine.js';
 
 const VERSION = CURRENT_VERSION;
 const HOST_ID = 'starw-workbench-host';
@@ -232,6 +232,7 @@ function renderWorkbenchMarkup() {
                   <div class="rw-card-desc">在双模型分离模式下，此模型负责阅读前文、角色卡与初稿，输出具体修改清单。不污染主对话。</div>
                 </div>
                 <div class="rw-row">
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_budget_btn">预览审稿输入体量（零消耗）</button>
                   <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_test_btn">测试审稿模型连通</button>
                 </div>
               </div>
@@ -265,7 +266,7 @@ function renderWorkbenchMarkup() {
                     </div>
                   </div>
                 </div>
-                <div class="rw-grid-2">
+                <div class="rw-grid-3">
                   <div class="rw-field">
                     <label for="rw_critic_model">模型名称</label>
                     <div class="rw-input-group">
@@ -283,34 +284,30 @@ function renderWorkbenchMarkup() {
                       <option value="high">high</option>
                     </select>
                   </div>
-                </div>
-                <div class="rw-grid-3">
                   <div class="rw-field">
                     <label for="rw_critic_temp">温度 (Temperature)</label>
                     <input type="number" id="rw_critic_temp" class="rw-input" min="0" max="2" step="0.05" />
                   </div>
-                  <div class="rw-field">
-                    <label for="rw_critic_max_tokens">Max Tokens</label>
-                    <input type="number" id="rw_critic_max_tokens" class="rw-input" min="256" max="32000" step="256" />
-                  </div>
-                  <div class="rw-field">
-                    <label for="rw_critic_timeout">超时（秒）</label>
-                    <input type="number" id="rw_critic_timeout" class="rw-input" min="15" max="600" step="10" />
-                  </div>
                 </div>
               </div>
 
-              <div class="rw-grid-3">
+              <div class="rw-grid-2">
                 <div class="rw-field">
-                  <label for="rw_critic_turns">审稿前文参考轮数</label>
+                  <label for="rw_critic_turns">审稿前文参考轮数（不含本轮玩家输入，本轮必发）</label>
                   <input type="number" id="rw_critic_turns" class="rw-input" min="0" max="30" />
                 </div>
                 <div class="rw-field">
-                  <label for="rw_critic_common_max">通用最大输出 Tokens</label>
-                  <input type="number" id="rw_critic_common_max" class="rw-input" min="512" max="32000" step="256" />
+                  <label for="rw_critic_max_input">审稿输入上下文字符上限（0 = 不截断全文直发）</label>
+                  <input type="number" id="rw_critic_max_input" class="rw-input" min="0" max="500000" step="2000" placeholder="0 表示不截断，推荐大窗口模型填 0" />
+                </div>
+              </div>
+              <div class="rw-grid-2">
+                <div class="rw-field">
+                  <label for="rw_critic_common_max">最大输出 Tokens（max_tokens，仅控审稿回复长度）</label>
+                  <input type="number" id="rw_critic_common_max" class="rw-input" min="512" max="128000" step="512" />
                 </div>
                 <div class="rw-field">
-                  <label for="rw_critic_common_timeout">通用请求超时（秒）</label>
+                  <label for="rw_critic_common_timeout">请求超时（秒）</label>
                   <input type="number" id="rw_critic_common_timeout" class="rw-input" min="15" max="600" step="10" />
                 </div>
               </div>
@@ -1051,10 +1048,9 @@ export function createWorkbenchUI({
         setVal('rw_critic_model', c.customApi?.model || '');
         setVal('rw_critic_effort', c.customApi?.reasoningEffort || '');
         setVal('rw_critic_temp', c.customApi?.temperature ?? 0.5);
-        setVal('rw_critic_max_tokens', c.customApi?.maxTokens ?? c.maxTokens ?? 4096);
-        setVal('rw_critic_timeout', c.customApi?.timeoutSec ?? c.timeoutSec ?? 120);
         setVal('rw_critic_turns', c.contextTurns ?? 6);
-        setVal('rw_critic_common_max', c.maxTokens ?? 4096);
+        setVal('rw_critic_max_input', c.maxInputChars ?? 0);
+        setVal('rw_critic_common_max', c.maxTokens ?? 8192);
         setVal('rw_critic_common_timeout', c.timeoutSec ?? 120);
         setVal('rw_critic_draft_delivery', c.draftDelivery || 'in_chat');
         setChk('rw_critic_review_confirm', c.reviewBeforeRewrite);
@@ -1875,15 +1871,57 @@ export function createWorkbenchUI({
         bindCriticCustom('rw_critic_key', 'key');
         bindCriticCustom('rw_critic_model', 'model');
         bindCriticCustom('rw_critic_temp', 'temperature', true);
-        bindCriticCustom('rw_critic_max_tokens', 'maxTokens', true);
-        bindCriticCustom('rw_critic_timeout', 'timeoutSec', true);
         on('rw_critic_effort', 'change', e => {
             getSettings().critic.customApi.reasoningEffort = e.target.value;
             saveSettings();
         });
         on('rw_critic_turns', 'input', e => { getSettings().critic.contextTurns = Math.max(0, Math.min(30, Number(e.target.value) || 0)); saveSettings(); });
-        on('rw_critic_common_max', 'input', e => { getSettings().critic.maxTokens = Number(e.target.value) || 4096; saveSettings(); });
-        on('rw_critic_common_timeout', 'input', e => { getSettings().critic.timeoutSec = Number(e.target.value) || 120; saveSettings(); });
+        on('rw_critic_max_input', 'input', e => { getSettings().critic.maxInputChars = Math.max(0, Math.floor(Number(e.target.value) || 0)); saveSettings(); });
+        on('rw_critic_common_max', 'input', e => {
+            const val = Math.max(256, Math.floor(Number(e.target.value) || 8192));
+            getSettings().critic.maxTokens = val;
+            getSettings().critic.customApi.maxTokens = val;
+            saveSettings();
+        });
+        on('rw_critic_common_timeout', 'input', e => {
+            const val = Math.max(15, Math.floor(Number(e.target.value) || 120));
+            getSettings().critic.timeoutSec = val;
+            getSettings().critic.customApi.timeoutSec = val;
+            saveSettings();
+        });
+        on('rw_critic_budget_btn', 'click', async e => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            try {
+                const v = getView();
+                const cfg = getSettings();
+                const feedback = composedFeedback(cfg, undefined, 'dual').text;
+                const info = await inspectCriticPayloadBudget({
+                    draftText: v.reply?.text || '',
+                    targetIndex: v.reply?.index,
+                    baseFeedback: feedback,
+                    criticConfig: cfg.critic,
+                });
+                const rows = info.slots.map(s =>
+                    `<div class="rw-row-between" style="padding:6px 0; border-bottom:1px solid var(--rw-line);"><span>${escapeHtml(s.label)}</span><span class="rw-ver-tag">${s.chars.toLocaleString()} 字</span></div>`,
+                ).join('');
+                const statusBadge = info.maxInputChars === 0
+                    ? '<span class="rw-pill rw-pill-ok">当前模式：不截断全文直发</span>'
+                    : (info.truncated
+                        ? `<span class="rw-pill rw-pill-danger">已按上限 ${info.maxInputChars.toLocaleString()} 字触发裁剪</span>`
+                        : `<span class="rw-pill rw-pill-ok">未触发截断（上限 ${info.maxInputChars.toLocaleString()} 字）</span>`);
+                openDialog(
+                    '独立审稿模型 · 实际输入体量体检',
+                    `<div class="rw-row">${statusBadge}<span class="rw-pill">合计约 ${info.totalChars.toLocaleString()} 字（估算 ~${info.estTokens.toLocaleString()} Tokens）</span></div>`
+                    + `<div style="margin-top:6px;">${rows}</div>`,
+                    [{ label: '关闭', className: 'rw-btn-primary', isCancel: true, onClick: () => closeDialog() }],
+                );
+            } catch (err) {
+                globalThis.toastr?.error(`体检失败：${err.message}`);
+            } finally {
+                btn.disabled = false;
+            }
+        });
         on('rw_critic_draft_delivery', 'change', e => { getSettings().critic.draftDelivery = e.target.value; saveSettings(); });
         on('rw_critic_review_confirm', 'change', e => { getSettings().critic.reviewBeforeRewrite = e.target.checked; saveSettings(); });
         on('rw_critic_inc_card', 'change', e => { getSettings().critic.includeCharCard = e.target.checked; saveSettings(); });

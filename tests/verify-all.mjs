@@ -271,8 +271,30 @@ await (async () => {
         assert.ok(handoff.includes('初稿正文内容。'));
         assert.ok(handoff.includes('台词再自然点'));
 
-        assert.equal(compareSemver('4.3.0', '4.2.0'), 1);
-        console.log('  [PASS] gatherCriticContext + MVU + BaiBaiBook + userInput + draft handoff');
+        assert.equal(compareSemver('4.6.0', '4.5.1'), 1);
+
+        // Verify zero truncation when maxInputChars === 0 on very long messages & char cards
+        const longStory = '长篇正文测试内容。'.repeat(1000); // 9000 chars
+        const longDesc = '详细人物设定背景。'.repeat(600); // 5400 chars
+        const longCtx = {
+            ...ctx,
+            characters: [{ name: '唐舞琳', description: longDesc }],
+            chat: [
+                { is_user: false, name: '唐舞琳', mes: longStory },
+                { is_user: true, name: '陆衍舟', mes: '本轮完整玩家输入。'.repeat(300) },
+                { is_user: false, name: '唐舞琳', mes: '初稿正文。' },
+            ],
+        };
+        const noTrunc = await gatherCriticContext(longCtx, { targetIndex: 2, contextTurns: 4, maxInputChars: 0 });
+        assert.equal(noTrunc.truncated, false);
+        assert.ok(noTrunc.historyText.includes(longStory), 'Expected full 9000-char history without truncation');
+        assert.ok(noTrunc.charCard.includes(longDesc), 'Expected full 5400-char description without truncation');
+
+        const capped = await gatherCriticContext(longCtx, { targetIndex: 2, contextTurns: 4, maxInputChars: 8000 });
+        assert.equal(capped.truncated, true);
+        assert.equal(capped.userInput.length, '本轮完整玩家输入。'.repeat(300).length, 'userInput must never be truncated');
+
+        console.log('  [PASS] gatherCriticContext + MVU + BaiBaiBook + userInput + draft handoff + zero-truncation budget');
         passed++;
     } finally {
         delete globalThis.STBaiBaiBook;

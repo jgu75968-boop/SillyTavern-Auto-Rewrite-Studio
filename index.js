@@ -109,7 +109,8 @@ export function normalizeSettings(raw) {
     const criticDefaults = {
         apiMode: 'connection_profile',
         profileId: '',
-        maxTokens: 4096,
+        maxTokens: 8192,
+        maxInputChars: 0,
         timeoutSec: 120,
         contextTurns: 6,
         includeCharCard: true,

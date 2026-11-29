@@ -192,8 +192,8 @@ export function buildBlindComparisonMessages({
     if (customFocus?.trim()) {
         sections.push(`=== 评委重点考察维度（同等适用于两篇匿名稿） ===\n${customFocus.trim()}`);
     }
-    sections.push(`=== 【稿件甲】 ===\n${clip(slotAText, 5800)}`);
-    sections.push(`=== 【稿件乙】 ===\n${clip(slotBText, 5800)}`);
+    sections.push(`=== 【稿件甲】 ===\n${String(slotAText ?? '').trim()}`);
+    sections.push(`=== 【稿件乙】 ===\n${String(slotBText ?? '').trim()}`);
     return [
         { role: 'system', content: String(systemPrompt || DEFAULT_BLIND_COMPARE_SYSTEM_PROMPT).trim() },
         { role: 'user', content: sections.join('\n\n') },
@@ -211,16 +211,16 @@ export function buildAuditComparisonMessages({
     customFocus = '',
     systemPrompt = DEFAULT_AUDIT_COMPARE_SYSTEM_PROMPT,
 }) {
-    const diffSummary = diffResult ? summarizeChangesForAI(diffResult, 2800) : '';
+    const diffSummary = diffResult ? summarizeChangesForAI(diffResult, 4000) : '';
     const sections = [
         `=== 核查对象 ===\n版本 A（旧版/基准稿）：${baseLabel}\n版本 B（新版/改稿）：${targetLabel}`,
     ];
     if (diffSummary) sections.push(`=== 字面变动量化与摘录 ===\n${diffSummary}`);
-    if (feedbackUsed?.trim()) sections.push(`=== 当时使用的修改意见 ===\n${clip(feedbackUsed, 2200)}`);
-    if (critiqueUsed?.trim()) sections.push(`=== 独立审稿模型当时的批注 ===\n${clip(critiqueUsed, 2200)}`);
+    if (feedbackUsed?.trim()) sections.push(`=== 当时使用的修改意见 ===\n${feedbackUsed.trim()}`);
+    if (critiqueUsed?.trim()) sections.push(`=== 独立审稿模型当时的批注 ===\n${critiqueUsed.trim()}`);
     if (customFocus?.trim()) sections.push(`=== 用户本次重点关注的核查维度 ===\n${customFocus.trim()}`);
-    sections.push(`=== 【版本 A：${baseLabel}】 ===\n${clip(baseText, 5500)}`);
-    sections.push(`=== 【版本 B：${targetLabel}】 ===\n${clip(targetText, 5500)}`);
+    sections.push(`=== 【版本 A：${baseLabel}】 ===\n${String(baseText ?? '').trim()}`);
+    sections.push(`=== 【版本 B：${targetLabel}】 ===\n${String(targetText ?? '').trim()}`);
 
     return [
         { role: 'system', content: String(systemPrompt || DEFAULT_AUDIT_COMPARE_SYSTEM_PROMPT).trim() },
