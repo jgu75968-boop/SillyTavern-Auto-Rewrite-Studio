@@ -30,7 +30,14 @@ import {
     renderSimpleMarkdown,
 } from './ui-helpers.js';
 
-const VERSION = '4.1.0';
+import {
+    CURRENT_VERSION,
+    REPO_URL,
+    checkRemoteUpdate,
+    triggerStExtensionUpdate,
+} from './updater.js';
+
+const VERSION = CURRENT_VERSION;
 const HOST_ID = 'starw-workbench-host';
 const TOPBAR_BTN_ID = 'starw-topbar-button';
 const MENU_ITEM_ID = 'starw-menu-item';
@@ -98,6 +105,7 @@ function renderWorkbenchMarkup() {
 <div class="rw-root" id="rw_root" data-theme="ink">
   <button type="button" class="rw-orb" id="rw_orb" title="点击打开墨韵审校工作台 · 按住可自由拖动位置" style="display:none;">
     <span class="rw-orb-glyph">校</span>
+    <span class="rw-orb-update-badge" id="rw_orb_update_badge"></span>
     <span class="rw-orb-dot" id="rw_orb_dot"></span>
   </button>
 
@@ -116,7 +124,7 @@ function renderWorkbenchMarkup() {
             <div class="rw-brand-copy">
               <div class="rw-brand-line">
                 <span class="rw-brand-title">墨韵审校 · 正文重写工作台</span>
-                <span class="rw-brand-ver">v${VERSION}</span>
+                <button type="button" class="rw-update-chip" id="rw_update_btn" title="点击检查并一键更新插件">v${VERSION} ↻</button>
               </div>
               <div class="rw-brand-sub" id="rw_stage_sub">${TAB_META.overview.sub}</div>
             </div>
@@ -669,7 +677,10 @@ function renderWorkbenchMarkup() {
                   <div class="rw-card-title">界面外观与悬浮球入口</div>
                   <div class="rw-card-desc">采用墨韵校样独立 Shadow DOM 工作台，彻底不占酒馆扩展抽屉空间；也可随时用 /rewrite 命令唤起。</div>
                 </div>
-                <button type="button" class="rw-btn rw-btn-sm" id="rw_ui_reset_orb_btn">重置悬浮球位置</button>
+                <div class="rw-row">
+                  <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_ui_update_btn">检查并一键更新</button>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_ui_reset_orb_btn">重置悬浮球位置</button>
+                </div>
               </div>
               <div class="rw-field">
                 <label for="rw_ui_theme">工作台校样主题</label>
@@ -680,6 +691,7 @@ function renderWorkbenchMarkup() {
               </div>
               ${makeSwitchRow('rw_ui_orb', '显示可自由拖动的「校」印悬浮球（推荐）', '按住可拖动到屏幕任意位置并自动记忆坐标，轻点打开工作台')}
               ${makeSwitchRow('rw_ui_topbar', '同时在酒馆顶部设置栏显示羽毛笔图标（可选）', '默认关闭，开启后也可从顶栏打开工作台')}
+              ${makeSwitchRow('rw_ui_auto_update', '启动时自动静默检测 GitHub 新版本', '检测到新版本时会在工作台顶栏与悬浮球右上角亮起红点提醒')}
             </div>
 
             <div class="rw-card">
@@ -731,9 +743,12 @@ export function createWorkbenchUI({
 
     let topbarTimer = null;
     let menuTimer = null;
+    let updateTimer = null;
     let escHandler = null;
     let orbResizeHandler = null;
     let observer = null;
+    let latestRemoteVersion = '';
+    let updateCheckDone = false;
     let chatResizeObserver = null;
     let bar = null;
     let shown = null;
@@ -1528,7 +1543,9 @@ export function createWorkbenchUI({
         const cfg = getSettings();
         const topChk = q('rw_ui_topbar'); if (topChk) topChk.checked = Boolean(cfg.ui.showTopbarButton);
         const orbChk = q('rw_ui_orb'); if (orbChk) orbChk.checked = cfg.ui.showFloatingOrb !== false;
+        const updChk = q('rw_ui_auto_update'); if (updChk) updChk.checked = cfg.ui.autoCheckUpdate !== false;
         applyTheme(cfg.ui.theme);
+        renderUpdateBadge();
 
         const list = q('rw_hist_list');
         if (!list) return;
@@ -1677,6 +1694,12 @@ export function createWorkbenchUI({
             applyOrbPosition();
             globalThis.toastr?.info('已将悬浮球重置到右下角默认位置。');
         });
+        on('rw_ui_auto_update', 'change', e => {
+            getSettings().ui.autoCheckUpdate = e.target.checked;
+            saveSettings();
+        });
+        on('rw_update_btn', 'click', () => void handleUpdateButtonClick());
+        on('rw_ui_update_btn', 'click', () => void handleUpdateButtonClick());
 
         // Auto rewrite sidebar switch
         on('rw_auto_toggle', 'change', e => {
@@ -2289,6 +2312,169 @@ export function createWorkbenchUI({
         }
     }
 
+    // ========== AUTO-CHECK & ONE-CLICK SELF-UPDATE ==========
+    function setUpdateButtonsState({ disabled, text }) {
+        for (const id of ['rw_update_btn', 'rw_ui_update_btn']) {
+            const btn = q(id);
+            if (!btn) continue;
+            if (disabled !== undefined) btn.disabled = Boolean(disabled);
+            if (text !== undefined) btn.textContent = text;
+        }
+    }
+
+    function renderUpdateBadge() {
+        const topBtn = q('rw_update_btn');
+        const pageBtn = q('rw_ui_update_btn');
+        const orb = q('rw_orb');
+        const hasNew = Boolean(latestRemoteVersion);
+        if (orb) {
+            orb.classList.toggle('has-update', hasNew);
+            orb.title = hasNew
+                ? `发现新版本 v${latestRemoteVersion}！点击打开工作台一键更新 · 按住可拖动位置`
+                : '点击打开墨韵审校工作台 · 按住可自由拖动位置';
+        }
+        if (topBtn) {
+            topBtn.classList.toggle('has-update', hasNew);
+            topBtn.textContent = hasNew ? `更新 v${latestRemoteVersion}` : `v${VERSION} ↻`;
+            topBtn.title = hasNew
+                ? `发现新版本 v${latestRemoteVersion}（当前 v${VERSION}），点击一键更新`
+                : '点击检查并一键更新插件';
+        }
+        if (pageBtn) {
+            pageBtn.textContent = hasNew ? `立即更新至 v${latestRemoteVersion}` : '检查并一键更新';
+        }
+    }
+
+    async function runSilentUpdateCheck() {
+        if (updateCheckDone || disposed) return;
+        if (getSettings().ui?.autoCheckUpdate === false) return;
+        updateCheckDone = true;
+        const res = await checkRemoteUpdate({ timeoutMs: 8000, includeGitCheck: false });
+        if (disposed) return;
+        if (res.ok && res.hasUpdate) {
+            latestRemoteVersion = res.remoteVersion;
+            renderUpdateBadge();
+            globalThis.toastr?.info(`发现新版本 v${res.remoteVersion}（当前 v${VERSION}），可在工作台顶栏一键更新。`, '墨韵审校');
+        }
+    }
+
+    async function executeSelfUpdateFlow() {
+        setUpdateButtonsState({ disabled: true, text: '正在更新…' });
+        try {
+            const res = await triggerStExtensionUpdate();
+            if (res.ok) {
+                if (res.isUpToDate) {
+                    globalThis.toastr?.info(`本地扩展（${res.extensionName}）已是仓库最新提交。如界面仍是旧版，请 Ctrl+F5 强制刷新页面。`, '墨韵审校');
+                } else {
+                    latestRemoteVersion = '';
+                    renderUpdateBadge();
+                    openDialog(
+                        '插件更新成功',
+                        `<div class="rw-card-desc">已将 <b>${escapeHtml(res.extensionName)}</b> 更新至最新提交 <code>${escapeHtml(res.shortCommitHash || 'latest')}</code>。<br>点击下方按钮立即刷新页面即可加载新版（所有设置、意见仓库与历史快照均会自动保留）。</div>`,
+                        [
+                            { label: '立即刷新页面生效', className: 'rw-btn-primary', onClick: () => window.location.reload() },
+                            { label: '稍后手动刷新', isCancel: true, onClick: () => closeDialog() },
+                        ],
+                    );
+                }
+                return;
+            }
+
+            const hint = res.likelyManualInstall
+                ? `检测到本地目录 <b>${escapeHtml(res.extensionName)}</b> 不是通过 Git 克隆安装的（例如手动解压了 zip），因此酒馆无法直接执行 git pull。<br><br>建议：移走旧目录后，在酒馆「扩展 → 安装扩展」粘贴下方 GitHub 仓库链接安装，以后即可在工作台内一键更新：`
+                : `调用酒馆更新接口失败：${escapeHtml(res.error)}<br><br>也可以直接在酒馆「管理扩展」中更新，或粘贴下方链接重新安装：`;
+
+            openDialog(
+                '无法直接拉取更新',
+                `<div class="rw-card-desc">${hint}</div><input type="text" class="rw-input rw-mono" readonly value="${escapeHtml(REPO_URL)}" />`,
+                [
+                    {
+                        label: '复制 GitHub 链接',
+                        className: 'rw-btn-primary',
+                        onClick: async () => {
+                            try {
+                                await navigator.clipboard.writeText(REPO_URL);
+                                globalThis.toastr?.success('已复制 GitHub 仓库链接。', '墨韵审校');
+                            } catch {
+                                globalThis.toastr?.info(REPO_URL, '请手动复制链接');
+                            }
+                        },
+                    },
+                    { label: '关闭', isCancel: true, onClick: () => closeDialog() },
+                ],
+            );
+        } finally {
+            setUpdateButtonsState({ disabled: false });
+            renderUpdateBadge();
+        }
+    }
+
+    async function handleUpdateButtonClick() {
+        setUpdateButtonsState({ disabled: true, text: '检查中…' });
+        let check;
+        try {
+            check = await checkRemoteUpdate({ timeoutMs: 8000, includeGitCheck: true });
+        } finally {
+            setUpdateButtonsState({ disabled: false });
+            renderUpdateBadge();
+        }
+
+        if (check.ok && check.hasUpdate) {
+            latestRemoteVersion = check.remoteVersion;
+            renderUpdateBadge();
+            openDialog(
+                `发现新版本 v${check.remoteVersion}`,
+                `<div class="rw-card-desc">当前本地版本：<b>v${escapeHtml(VERSION)}</b> → GitHub 最新版本：<b>v${escapeHtml(check.remoteVersion)}</b>。<br>是否立即调用 SillyTavern 原生更新接口一键拉取新版？</div>`,
+                [
+                    {
+                        label: '立即一键更新',
+                        className: 'rw-btn-primary',
+                        onClick: () => {
+                            closeDialog();
+                            void executeSelfUpdateFlow();
+                        },
+                    },
+                    { label: '暂不更新', isCancel: true, onClick: () => closeDialog() },
+                ],
+            );
+            return;
+        }
+
+        if (check.ok && !check.hasUpdate) {
+            openDialog(
+                '当前已是最新版本',
+                `<div class="rw-card-desc">本地版本 <b>v${escapeHtml(VERSION)}</b> 与 GitHub 最新版本 <b>v${escapeHtml(check.remoteVersion || VERSION)}</b> 一致。<br>如果仓库刚刚推送了热修提交，你也可以直接强制同步一次。</div>`,
+                [
+                    {
+                        label: '仍然强制同步',
+                        onClick: () => {
+                            closeDialog();
+                            void executeSelfUpdateFlow();
+                        },
+                    },
+                    { label: '关闭', className: 'rw-btn-primary', isCancel: true, onClick: () => closeDialog() },
+                ],
+            );
+            return;
+        }
+
+        openDialog(
+            '检查远端版本失败',
+            `<div class="rw-card-desc">浏览器直连 GitHub 检测失败（${escapeHtml(check.error || '网络不可达')}）。<br>你仍可直接调用酒馆后端尝试拉取更新（走酒馆服务端网络）：</div>`,
+            [
+                {
+                    label: '直接尝试酒馆后端更新',
+                    className: 'rw-btn-primary',
+                    onClick: () => {
+                        closeDialog();
+                        void executeSelfUpdateFlow();
+                    },
+                },
+                { label: '取消', isCancel: true, onClick: () => closeDialog() },
+            ],
+        );
+    }
+
     function renderBar() {
         if (disposed) return;
         const v = getView();
@@ -2296,8 +2482,9 @@ export function createWorkbenchUI({
         syncEntryIndicators();
 
         const host = v.reply && document.querySelector(`#chat > .mes[mesid="${v.reply.index}"]`);
-        if (bar?.parentElement && bar.parentElement !== host) bar.remove();
-        if (!host) {
+        const mountTarget = host?.querySelector('.mes_block') || host;
+        if (bar?.parentElement && bar.parentElement !== mountTarget) bar.remove();
+        if (!mountTarget) {
             inlineNetworkLabel?.classList.remove('auto-rewrite-inline-network');
             inlineNetworkLabel = null;
             clearInterval(clock);
@@ -2305,8 +2492,8 @@ export function createWorkbenchUI({
             return;
         }
         if (!bar) bar = makeBar();
-        const mountedNew = bar.parentElement !== host;
-        if (mountedNew) host.append(bar);
+        const mountedNew = bar.parentElement !== mountTarget;
+        if (mountedNew) mountTarget.append(bar);
 
         const enteredBusy = v.busy && !wasBusy;
         wasBusy = v.busy;
@@ -2436,6 +2623,13 @@ export function createWorkbenchUI({
 
         sync();
         refresh();
+        renderUpdateBadge();
+        if (!updateTimer && !updateCheckDone) {
+            updateTimer = setTimeout(() => {
+                updateTimer = null;
+                void runSilentUpdateCheck();
+            }, 4000);
+        }
     }
 
     function dispose() {
@@ -2444,6 +2638,7 @@ export function createWorkbenchUI({
         labState.abort?.abort();
         if (topbarTimer) { clearInterval(topbarTimer); topbarTimer = null; }
         if (menuTimer) { clearInterval(menuTimer); menuTimer = null; }
+        if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
         if (escHandler) { window.removeEventListener('keydown', escHandler); escHandler = null; }
         if (orbResizeHandler) { window.removeEventListener('resize', orbResizeHandler); orbResizeHandler = null; }
         observer?.disconnect(); observer = null;

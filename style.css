@@ -47,7 +47,20 @@
 }
 
 /* Chat Message Bottom Compact Bar (Editorial Ink tone) */
+/* Defensive guard: if ever mounted directly under flex-row .mes, force full-width next row so .mes_block is never squeezed */
+#chat > .mes:has(> .auto-rewrite-footer) {
+  flex-wrap: wrap;
+}
+
+#chat > .mes > .auto-rewrite-footer {
+  flex: 0 0 100%;
+  width: 100%;
+}
+
 .auto-rewrite-footer {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   margin-top: 8px;
   padding-top: 7px;
   border-top: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, rgba(242, 237, 228, 0.14)) 70%, transparent);

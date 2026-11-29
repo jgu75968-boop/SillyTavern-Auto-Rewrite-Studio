@@ -134,6 +134,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/diff-engine.js',
         'src/ai-analyzer.js',
         'src/ui-helpers.js',
+        'src/updater.js',
         'src/workbench-ui.js',
     ];
 
