@@ -1,10 +1,28 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// Stub SillyTavern host module imports when running unit tests outside SillyTavern
+registerHooks({
+    resolve(specifier, context, nextResolve) {
+        if (specifier.endsWith('/extensions.js')) {
+            return { shortCircuit: true, url: 'data:text/javascript,export function getContext(){return null;}' };
+        }
+        return nextResolve(specifier, context);
+    },
+});
+
 import { computeTextDiff, extractProse, summarizeChangesForAI, tokenizeText } from '../src/diff-engine.js';
 import { escapeHtml, renderDiffHtml, renderSimpleMarkdown } from '../src/ui-helpers.js';
+const {
+    findTurnUserInput,
+    gatherCriticContext,
+    buildCriticMessages,
+    buildRewriteInstructionFromCritique,
+} = await import('../src/critic-engine.js');
+const { compareSemver } = await import('../src/updater.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -166,5 +184,87 @@ test('all internal module imports resolve to existing files and ST core imports 
         }
     }
 });
+
+console.log('\n5) Dual-Model Context & Ecosystem Compat Tests (MVU / BaiBaiBook / UserInput / Draft)');
+await (async () => {
+    const mockChat = [
+        { is_user: true, name: '陆衍舟', mes: '早前的对话，已被柏宝书省略', extra: { bbs_omit: true } },
+        { is_user: true, name: '陆衍舟', mes: '上一轮普通输入' },
+        { is_user: false, name: '唐舞琳', mes: '上一轮回复', variables: [{ stat_data: { 好感度: 55, 地点: '海神阁' } }], swipe_id: 0 },
+        { is_user: true, name: '陆衍舟', mes: '本轮玩家原始指令：带她去买糖葫芦并询问考核细节。' },
+        { is_user: false, name: '唐舞琳', mes: '<pre>分析</pre>初稿正文内容。', variables: [{ stat_data: { 好感度: 60 } }], swipe_id: 0 },
+    ];
+
+    const turnInput = findTurnUserInput(mockChat, 4);
+    assert.equal(turnInput.index, 3);
+    assert.ok(turnInput.text.includes('买糖葫芦'));
+
+    globalThis.STBaiBaiBook = {
+        getSnapshot: () => ({
+            state: { time: '傍晚', location: '史莱克商业街', sceneFocus: { situation: '结伴逛街' } },
+            protagonist: { identity: '学员' },
+            npcs: [{ name: '唐舞琳', relation: '队友', affinityInner: 1, affinityOuter: 1 }],
+            plans: [{ status: 'open', content: '查明第八关考核内容' }],
+        }),
+        getHistory: () => ({ relativeText: '[1天前] 完成第七关体能考核。' }),
+    };
+
+    try {
+        const ctx = {
+            name1: '陆衍舟',
+            name2: '唐舞琳',
+            characterId: 0,
+            characters: [{ name: '唐舞琳', description: '性格坚毅的少女' }],
+            chat: mockChat,
+            extensionPrompts: {
+                baibai_book_vector_recall: { value: '[向量召回] 她喜欢山楂味糖葫芦。' },
+                custom_note: { value: '其他扩展备注' },
+            },
+            getWorldInfoPrompt: async () => ({ worldInfoBefore: '【世界书】史莱克城禁止私斗。' }),
+        };
+
+        // Even when contextTurns === 0, userInput must still be preserved!
+        const bundleZero = await gatherCriticContext(ctx, { targetIndex: 4, contextTurns: 0 });
+        assert.ok(bundleZero.userInput.includes('买糖葫芦'));
+        assert.equal(bundleZero.historyText, '');
+
+        const bundleFull = await gatherCriticContext(ctx, { targetIndex: 4, contextTurns: 6 });
+        assert.ok(bundleFull.worldInfo.includes('史莱克城禁止私斗'));
+        assert.ok(bundleFull.externalMemory.includes('第七关体能考核'));
+        assert.ok(bundleFull.externalMemory.includes('山楂味糖葫芦'));
+        assert.ok(bundleFull.externalMemory.includes('其他扩展备注'));
+        assert.ok(bundleFull.mvuState.includes('"好感度": 55'));
+        assert.ok(!bundleFull.historyText.includes('已被柏宝书省略'));
+        assert.ok(!bundleFull.historyText.includes('买糖葫芦')); // separated into dedicated userInput block
+
+        const criticMsgs = buildCriticMessages({
+            draftText: mockChat[4].mes,
+            baseFeedback: '去AI味',
+            contextBundle: bundleFull,
+        });
+        assert.ok(criticMsgs[1].content.includes('=== 本轮玩家原始输入'));
+        assert.ok(criticMsgs[1].content.includes('=== 当前 MVU 变量状态'));
+        assert.ok(criticMsgs[1].content.includes('=== 外部记忆与插件上下文'));
+        assert.ok(criticMsgs[1].content.includes('初稿正文内容。'));
+
+        const handoff = buildRewriteInstructionFromCritique({
+            critique: '台词再自然点',
+            draftText: mockChat[4].mes,
+            userInput: bundleFull.userInput,
+            embedDraftAndInput: true,
+        });
+        assert.ok(handoff.includes('【本轮玩家原始输入】'));
+        assert.ok(handoff.includes('买糖葫芦'));
+        assert.ok(handoff.includes('【待重写的初稿原文】'));
+        assert.ok(handoff.includes('初稿正文内容。'));
+        assert.ok(handoff.includes('台词再自然点'));
+
+        assert.equal(compareSemver('4.3.0', '4.2.0'), 1);
+        console.log('  [PASS] gatherCriticContext + MVU + BaiBaiBook + userInput + draft handoff');
+        passed++;
+    } finally {
+        delete globalThis.STBaiBaiBook;
+    }
+})();
 
 console.log(`\nAll ${passed} tests passed!`);

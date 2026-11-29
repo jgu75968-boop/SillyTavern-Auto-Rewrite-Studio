@@ -91,12 +91,16 @@ export function updateInplacePrompts(job, type = 'swipe') {
     // tool exchange, rather than being repeated after its results.
     const tail = getContext().chat.slice(job.index);
     const depth = type === 'swipe' ? 0 : tail.filter(m => !m.is_system || Array.isArray(m.extra?.tool_invocations)).length;
-    const draft = getRegexedString(job.original.mes, regex_placement.AI_OUTPUT, { isPrompt: true, depth: depth + 1 });
     const feedback = getRegexedString(job.inplaceFeedback, regex_placement.USER_INPUT, { isPrompt: true, depth });
-    // Native CC in-chat injection visits newest first (user, assistant), then
-    // inserts at the start of chatHistory: assistant draft -> user feedback.
-    getContext().setExtensionPrompt(job.injectionKeys[0], draft, core.extension_prompt_types.IN_CHAT,
-        depth, true, core.extension_prompt_roles.ASSISTANT);
+    if (job.skipInplaceDraft) {
+        delete getContext().extensionPrompts[job.injectionKeys[0]];
+    } else {
+        const draft = getRegexedString(job.original.mes, regex_placement.AI_OUTPUT, { isPrompt: true, depth: depth + 1 });
+        // Native CC in-chat injection visits newest first (user, assistant), then
+        // inserts at the start of chatHistory: assistant draft -> user feedback.
+        getContext().setExtensionPrompt(job.injectionKeys[0], draft, core.extension_prompt_types.IN_CHAT,
+            depth, true, core.extension_prompt_roles.ASSISTANT);
+    }
     getContext().setExtensionPrompt(job.injectionKeys[1], feedback, core.extension_prompt_types.IN_CHAT,
         depth, true, core.extension_prompt_roles.USER);
 }

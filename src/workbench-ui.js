@@ -36,6 +36,7 @@ import {
     checkRemoteUpdate,
     triggerStExtensionUpdate,
 } from './updater.js';
+import { detectEcosystemCompat } from './critic-engine.js';
 
 const VERSION = CURRENT_VERSION;
 const HOST_ID = 'starw-workbench-host';
@@ -180,6 +181,7 @@ function renderWorkbenchMarkup() {
                 <button type="button" class="rw-btn" id="rw_ov_goto_lab_btn">打开提示词工坊</button>
               </div>
               <div class="rw-card-desc" id="rw_ov_status_line">状态：等待下一次生成</div>
+              <div class="rw-row" id="rw_ov_compat_pills"></div>
             </div>
 
             <div class="rw-card">
@@ -313,9 +315,20 @@ function renderWorkbenchMarkup() {
                 </div>
               </div>
 
+              <div class="rw-field">
+                <label for="rw_critic_draft_delivery">阶段 2 · 初稿原文与玩家输入如何交给重写模型</label>
+                <select id="rw_critic_draft_delivery" class="rw-select">
+                  <option value="in_chat">原生对话插入（推荐：前文+本轮玩家输入 → assistant 初稿原文 → user 审稿意见）</option>
+                  <option value="both">双保险（既插入 assistant 初稿消息，又在审稿指令中内嵌原文与玩家输入）</option>
+                  <option value="inline_text">仅内嵌到交接文本（适合会重排或屏蔽 IN_CHAT 助手消息的特殊预设）</option>
+                </select>
+              </div>
+
               ${makeSwitchRow('rw_critic_review_confirm', '审稿完成后先弹窗确认，再发给重写模型', '开启后可审阅、删改独立审稿模型给出的批注，确认满意再开始写新正文')}
               ${makeSwitchRow('rw_critic_inc_card', '审稿时附带角色卡与玩家人设摘要', '帮助审稿模型判断人物是否 OOC 或违背设定')}
-              ${makeSwitchRow('rw_critic_inc_world', '审稿时附带当前激活的扩展上下文 / 世界书摘要', '防止审稿模型误判世界观设定与剧情前提')}
+              ${makeSwitchRow('rw_critic_inc_world', '审稿时附带当前激活世界书条目（蓝灯 + 命中绿灯）', '防止审稿模型误判世界观设定与剧情前提')}
+              ${makeSwitchRow('rw_critic_inc_memory', '审稿时桥接外部记忆（柏宝书 / 千千结 / 数据库）', '自动读取 STBaiBaiBook、qqj_v3、AutoCardUpdaterAPI 公开只读记忆与召回')}
+              ${makeSwitchRow('rw_critic_inc_mvu', '审稿时附带当前 MVU 状态变量（stat_data）', '让审稿模型核对数值/好感/物品一致性；变量更新块仍由重写模型负责维护')}
               ${makeSwitchRow('rw_critic_inc_base', '传递给重写模型时额外附上原始修改意见全文', '默认关闭：只传审稿模型浓缩后的具体批注，避免上下文过长')}
 
               <details class="rw-details">
@@ -333,7 +346,7 @@ function renderWorkbenchMarkup() {
                   </div>
                   <div class="rw-field">
                     <div class="rw-row-between">
-                      <label for="rw_critic_handoff">审稿 → 重写交接模板（占位符：{{critique}}、{{quickBlock}}、{{baseFeedback}}）</label>
+                      <label for="rw_critic_handoff">审稿 → 重写交接模板（占位符：{{critique}}、{{draft}}、{{userInput}}、{{quickBlock}}）</label>
                       <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_reset_handoff">恢复默认</button>
                     </div>
                     <textarea id="rw_critic_handoff" class="rw-textarea" rows="6"></textarea>
@@ -936,6 +949,18 @@ export function createWorkbenchUI({
         const statusLine = q('rw_ov_status_line');
         if (statusLine) statusLine.textContent = `当前状态：${v.status}`;
 
+        const compatBox = q('rw_ov_compat_pills');
+        if (compatBox) {
+            const eco = detectEcosystemCompat();
+            const tags = [
+                `<span class="rw-pill ${eco.mvu ? 'rw-pill-ok' : ''}">MVU 变量：${eco.mvu ? '已连接' : '未启用'}</span>`,
+                `<span class="rw-pill ${eco.baibai ? 'rw-pill-ok' : ''}">柏宝书：${eco.baibai ? '已连接' : '未检测到'}</span>`,
+                `<span class="rw-pill ${eco.qqj ? 'rw-pill-ok' : ''}">千千结：${eco.qqj ? '已连接' : '未检测到'}</span>`,
+                `<span class="rw-pill ${eco.acu ? 'rw-pill-ok' : ''}">数据库：${eco.acu ? '已连接' : '未检测到'}</span>`,
+            ];
+            compatBox.innerHTML = tags.join('');
+        }
+
         const composed = composedFeedback(cfg);
         const ctxDesc = q('rw_ov_context_desc');
         if (ctxDesc) {
@@ -994,9 +1019,12 @@ export function createWorkbenchUI({
         setVal('rw_critic_turns', c.contextTurns ?? 6);
         setVal('rw_critic_common_max', c.maxTokens ?? 4096);
         setVal('rw_critic_common_timeout', c.timeoutSec ?? 120);
+        setVal('rw_critic_draft_delivery', c.draftDelivery || 'in_chat');
         setChk('rw_critic_review_confirm', c.reviewBeforeRewrite);
         setChk('rw_critic_inc_card', c.includeCharCard !== false);
         setChk('rw_critic_inc_world', c.includeWorldInfo !== false);
+        setChk('rw_critic_inc_memory', c.includeExternalMemory !== false);
+        setChk('rw_critic_inc_mvu', c.includeMvuState !== false);
         setChk('rw_critic_inc_base', Boolean(c.includeBaseFeedbackInHandoff));
         setVal('rw_critic_sys_prompt', c.systemPrompt || '');
         setVal('rw_critic_handoff', c.handoffTemplate || '');
@@ -1777,9 +1805,12 @@ export function createWorkbenchUI({
         on('rw_critic_turns', 'input', e => { getSettings().critic.contextTurns = Math.max(0, Math.min(30, Number(e.target.value) || 0)); saveSettings(); });
         on('rw_critic_common_max', 'input', e => { getSettings().critic.maxTokens = Number(e.target.value) || 4096; saveSettings(); });
         on('rw_critic_common_timeout', 'input', e => { getSettings().critic.timeoutSec = Number(e.target.value) || 120; saveSettings(); });
+        on('rw_critic_draft_delivery', 'change', e => { getSettings().critic.draftDelivery = e.target.value; saveSettings(); });
         on('rw_critic_review_confirm', 'change', e => { getSettings().critic.reviewBeforeRewrite = e.target.checked; saveSettings(); });
         on('rw_critic_inc_card', 'change', e => { getSettings().critic.includeCharCard = e.target.checked; saveSettings(); });
         on('rw_critic_inc_world', 'change', e => { getSettings().critic.includeWorldInfo = e.target.checked; saveSettings(); });
+        on('rw_critic_inc_memory', 'change', e => { getSettings().critic.includeExternalMemory = e.target.checked; saveSettings(); });
+        on('rw_critic_inc_mvu', 'change', e => { getSettings().critic.includeMvuState = e.target.checked; saveSettings(); });
         on('rw_critic_inc_base', 'change', e => { getSettings().critic.includeBaseFeedbackInHandoff = e.target.checked; saveSettings(); });
         on('rw_critic_sys_prompt', 'input', e => { getSettings().critic.systemPrompt = e.target.value; saveSettings(); });
         on('rw_critic_handoff', 'input', e => { getSettings().critic.handoffTemplate = e.target.value; saveSettings(); });

@@ -155,6 +155,9 @@ export function normalizeSettings(raw) {
         contextTurns: 6,
         includeCharCard: true,
         includeWorldInfo: true,
+        includeExternalMemory: true,
+        includeMvuState: true,
+        draftDelivery: 'in_chat',
         includeBaseFeedbackInHandoff: false,
         reviewBeforeRewrite: false,
         systemPrompt: DEFAULT_CRITIC_SYSTEM_PROMPT,
@@ -704,12 +707,17 @@ async function rewrite(attempt, automatic = true, notice = null) {
             job.criticModel = criticRes.modelLabel;
             job.criticElapsedMs = criticRes.elapsedMs;
 
+            const delivery = cfg.critic.draftDelivery || 'in_chat';
+            job.skipInplaceDraft = delivery === 'inline_text';
             finalFeedbackToRewriter = buildRewriteInstructionFromCritique({
                 critique: acceptedCritique,
+                draftText: attempt.text,
+                userInput: criticRes.userInput,
                 baseFeedback,
                 quickText,
                 handoffTemplate: cfg.critic.handoffTemplate,
                 includeBaseFeedback: Boolean(cfg.critic.includeBaseFeedbackInHandoff),
+                embedDraftAndInput: delivery === 'inline_text' || delivery === 'both',
             });
 
             // Re-verify chat remained intact while critic ran
