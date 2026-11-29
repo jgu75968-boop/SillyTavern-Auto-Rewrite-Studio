@@ -1,0 +1,2437 @@
+import {
+    bindingCatalog,
+    bindingContext,
+    composedFeedback,
+    entryId,
+    matchEntry,
+    moveEntry,
+    normalizeEntry,
+    presetKey,
+    sortedEntries,
+} from '../feedback-library.js';
+import {
+    describeAuxConfig,
+    fetchAuxCustomModels,
+    listAuxConnectionProfiles,
+    testAuxConnection,
+} from './aux-api.js';
+import { computeTextDiff, summarizeChangesForAI } from './diff-engine.js';
+import {
+    resolveAnalyzerConfig,
+    runAiPromptOptimization,
+    runAiVersionComparison,
+} from './ai-analyzer.js';
+import {
+    ICONS,
+    escapeHtml,
+    formatDuration,
+    formatTimeShort,
+    renderDiffHtml,
+    renderSimpleMarkdown,
+} from './ui-helpers.js';
+
+const VERSION = '4.0.0';
+const HOST_ID = 'starw-workbench-host';
+const TOPBAR_BTN_ID = 'starw-topbar-button';
+const MENU_ITEM_ID = 'starw-menu-item';
+const MINI_LAUNCHER_ID = 'starw-mini-launcher';
+
+const THEMES = [
+    { id: 'studio', label: '深空靛蓝' },
+    { id: 'paper', label: '暖砂纸墨' },
+    { id: 'slate', label: '暗夜翡翠' },
+];
+
+const TAB_META = {
+    overview: { title: '审校工作室概览', sub: '查看当前流水线模式、各模型通道状态与实时生效的修改意见' },
+    models: { title: '流水线与模型配置', sub: '自由切换一体化重写或双模型分离模式（独立审稿模型 → 重写模型）' },
+    diff: { title: '多版本逐字对比与 AI 审析', sub: '对比初稿、二版、三版等任意版本字级增删，并调用 AI 评析改写质量' },
+    promptlab: { title: '提示词迭代工坊', sub: '根据对比发现的不足，让 AI 诊断并优化修改意见或审稿提示词（支持 Diff 与回滚）' },
+    library: { title: '修改意见条目仓库', sub: '多条目顺序组合，支持常驻与按预设 / 角色自动匹配，导入导出 JSON' },
+    history: { title: '审校历史与界面外观', sub: '回溯历次重写的审稿批注与耗时，定制工作台主题与快捷入口' },
+};
+
+const INHERITED_RESET = {
+    'font-family': "'MiSans','HarmonyOS Sans SC','PingFang SC','Microsoft YaHei',-apple-system,BlinkMacSystemFont,'Segoe UI','Inter',system-ui,sans-serif",
+    'font-size': '14px',
+    'font-weight': '400',
+    'font-style': 'normal',
+    'line-height': '1.55',
+    'letter-spacing': 'normal',
+    'text-align': 'left',
+    'text-transform': 'none',
+    'text-shadow': 'none',
+    'white-space': 'normal',
+    color: '#eef2f8',
+    direction: 'ltr',
+};
+
+function makeSwitchRow(id, title, sub = '') {
+    return `
+      <label class="rw-switch-row">
+        <div class="rw-switch-text">
+          <span class="rw-switch-title">${escapeHtml(title)}</span>
+          ${sub ? `<span class="rw-switch-sub">${escapeHtml(sub)}</span>` : ''}
+        </div>
+        <span class="rw-switch">
+          <input type="checkbox" id="${id}" />
+          <span class="rw-switch-track"></span>
+        </span>
+      </label>`;
+}
+
+function guardEditableArrowKeys(root) {
+    const isEditable = el => el instanceof HTMLInputElement
+        || el instanceof HTMLTextAreaElement
+        || el instanceof HTMLSelectElement
+        || el?.isContentEditable;
+    const stopNavKeys = e => {
+        if (!isEditable(e.target)) return;
+        if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter'].includes(e.key)) {
+            e.stopPropagation();
+        }
+    };
+    root.addEventListener('keydown', stopNavKeys, true);
+}
+
+function renderWorkbenchMarkup() {
+    return `
+<div class="rw-root" id="rw_root" data-theme="studio">
+  <button type="button" class="rw-orb" id="rw_orb" title="打开正文重写 · 审校工作台" style="display:none;">
+    ${ICONS.feather}
+    <span class="rw-orb-dot" id="rw_orb_dot"></span>
+  </button>
+
+  <div class="rw-progress" id="rw_progress" style="display:none;">
+    <span class="rw-pulse"></span>
+    <span class="rw-progress-text" id="rw_progress_text">正在执行独立审稿…</span>
+    <button type="button" class="rw-btn rw-btn-sm rw-btn-danger" id="rw_progress_cancel">取消</button>
+  </div>
+
+  <div class="rw-overlay" id="rw_overlay" tabindex="-1">
+    <div class="rw-shell" role="dialog" aria-modal="true" aria-label="正文重写审校工作台">
+      <aside class="rw-sidebar">
+        <div class="rw-brand">
+          <div class="rw-brand-left">
+            <div class="rw-brand-mark">${ICONS.feather}</div>
+            <div>
+              <div class="rw-brand-title">正文重写</div>
+              <div class="rw-brand-tag">REWRITE STUDIO</div>
+            </div>
+          </div>
+          <div class="rw-mobile-actions">
+            <button type="button" class="rw-chip-btn" id="rw_mobile_theme_btn">深空靛蓝</button>
+            <button type="button" class="rw-icon-btn" id="rw_mobile_close_btn" title="关闭">${ICONS.close}</button>
+          </div>
+        </div>
+
+        <nav class="rw-nav" id="rw_nav">
+          <button type="button" class="rw-nav-btn is-active" data-tab="overview">${ICONS.overview}<span>工作室概览</span></button>
+          <button type="button" class="rw-nav-btn" data-tab="models">${ICONS.models}<span>流水线与模型</span><span class="rw-nav-badge" id="rw_badge_mode">一体化</span></button>
+          <button type="button" class="rw-nav-btn" data-tab="diff">${ICONS.diff}<span>版本对比 / AI审析</span></button>
+          <button type="button" class="rw-nav-btn" data-tab="promptlab">${ICONS.promptlab}<span>提示词工坊</span></button>
+          <button type="button" class="rw-nav-btn" data-tab="library">${ICONS.library}<span>修改意见仓库</span><span class="rw-nav-badge" id="rw_badge_lib">0</span></button>
+          <button type="button" class="rw-nav-btn" data-tab="history">${ICONS.history}<span>审校历史与外观</span></button>
+        </nav>
+
+        <div class="rw-sidebar-foot">
+          <label class="rw-power-card" title="每次新生成回复后自动执行一轮重写">
+            <span class="rw-power-label">
+              <span class="rw-dot" id="rw_auto_dot"></span>
+              <span id="rw_auto_text">自动重写关闭</span>
+            </span>
+            <span class="rw-switch">
+              <input type="checkbox" id="rw_auto_toggle" />
+              <span class="rw-switch-track"></span>
+            </span>
+          </label>
+          <div class="rw-foot-meta">
+            <button type="button" class="rw-chip-btn" id="rw_theme_btn" title="切换工作台主题">主题：深空靛蓝</button>
+            <span class="rw-ver-tag">v${VERSION}</span>
+          </div>
+        </div>
+      </aside>
+
+      <div class="rw-stage">
+        <header class="rw-stage-head">
+          <div>
+            <div class="rw-stage-title" id="rw_stage_title">${TAB_META.overview.title}</div>
+            <div class="rw-stage-sub" id="rw_stage_sub">${TAB_META.overview.sub}</div>
+          </div>
+          <div class="rw-head-actions">
+            <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_head_rewrite_btn">立即重写最新回复</button>
+            <button type="button" class="rw-icon-btn" id="rw_close_btn" title="关闭 (ESC)">${ICONS.close}</button>
+          </div>
+        </header>
+
+        <main class="rw-body">
+          <!-- TAB 1: 概览 -->
+          <section class="rw-page is-active" data-page="overview">
+            <div class="rw-card">
+              <div class="rw-grid-3">
+                <div class="rw-stat-box">
+                  <span class="rw-stat-label">当前流水线模式</span>
+                  <span class="rw-stat-value" id="rw_stat_mode">-</span>
+                </div>
+                <div class="rw-stat-box">
+                  <span class="rw-stat-label">独立审稿模型（阶段 1）</span>
+                  <span class="rw-stat-value" id="rw_stat_critic">-</span>
+                </div>
+                <div class="rw-stat-box">
+                  <span class="rw-stat-label">重写执行模型（阶段 2）</span>
+                  <span class="rw-stat-value" id="rw_stat_rewriter">-</span>
+                </div>
+              </div>
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-primary" id="rw_ov_rewrite_btn">立即重写最新回复</button>
+                <button type="button" class="rw-btn" id="rw_ov_toggle_mode_btn">切换一体化 / 双模型模式</button>
+                <button type="button" class="rw-btn" id="rw_ov_goto_diff_btn">查看版本逐字对比</button>
+                <button type="button" class="rw-btn" id="rw_ov_goto_lab_btn">打开提示词工坊</button>
+              </div>
+              <div class="rw-card-desc" id="rw_ov_status_line">状态：等待下一次生成</div>
+            </div>
+
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">当前生效的修改意见组合</div>
+                  <div class="rw-card-desc" id="rw_ov_context_desc">按当前写作预设与角色自动匹配生效条目</div>
+                </div>
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_ov_goto_lib_btn">管理意见仓库</button>
+              </div>
+              <div class="rw-row" id="rw_ov_active_pills"></div>
+              <pre class="rw-pre" id="rw_ov_feedback_preview"></pre>
+            </div>
+          </section>
+
+          <!-- TAB 2: 流水线与模型 -->
+          <section class="rw-page" data-page="models">
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">重写流水线模式</div>
+                  <div class="rw-card-desc">选择由单模型一步到位，或拆分“独立审稿模型出批注 → 重写模型写正文”两阶段协作。</div>
+                </div>
+              </div>
+              <div class="rw-mode-grid">
+                <button type="button" class="rw-mode-card" id="rw_mode_unified" data-mode="unified">
+                  <div class="rw-mode-head">
+                    <span class="rw-mode-name">一体化模式（原版）</span>
+                    <span class="rw-pill">单次请求</span>
+                  </div>
+                  <div class="rw-mode-desc">直接把修改意见发给重写模型，由重写模型先输出分析再写新正文。速度快、省额度。</div>
+                </button>
+                <button type="button" class="rw-mode-card" id="rw_mode_dual" data-mode="dual">
+                  <div class="rw-mode-head">
+                    <span class="rw-mode-name">双模型分离模式（独立审稿）</span>
+                    <span class="rw-pill rw-pill-accent">强审强写</span>
+                  </div>
+                  <div class="rw-mode-desc">阶段 1 用擅长逻辑分析的独立审稿模型逐句挑刺出修改单；阶段 2 交给擅长文笔的重写模型专注写正文。</div>
+                </button>
+              </div>
+            </div>
+
+            <!-- 阶段 1: 独立审稿模型 -->
+            <div class="rw-card" id="rw_critic_card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">阶段 1 · 独立审稿模型（Critic）</div>
+                  <div class="rw-card-desc">在双模型分离模式下，此模型负责阅读前文、角色卡与初稿，输出具体修改清单。不污染主对话。</div>
+                </div>
+                <div class="rw-row">
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_test_btn">测试审稿模型连通</button>
+                </div>
+              </div>
+
+              <div class="rw-grid-2">
+                <div class="rw-field">
+                  <label for="rw_critic_api_mode">审稿模型通道</label>
+                  <select id="rw_critic_api_mode" class="rw-select">
+                    <option value="connection_profile">酒馆连接配置（Connection Profile）</option>
+                    <option value="custom_openai">独立 OpenAI 兼容 API（填 URL / Key）</option>
+                    <option value="same_as_main">复用当前主 API（静默生成）</option>
+                  </select>
+                </div>
+                <div class="rw-field" id="rw_critic_profile_wrap">
+                  <label for="rw_critic_profile_id">选择连接配置</label>
+                  <select id="rw_critic_profile_id" class="rw-select"></select>
+                </div>
+              </div>
+
+              <div id="rw_critic_custom_wrap" style="display:none; flex-direction:column; gap:10px;">
+                <div class="rw-grid-2">
+                  <div class="rw-field">
+                    <label for="rw_critic_url">API Base URL</label>
+                    <input type="text" id="rw_critic_url" class="rw-input rw-mono" placeholder="https://api.example.com/v1" />
+                  </div>
+                  <div class="rw-field">
+                    <label for="rw_critic_key">API Key</label>
+                    <div class="rw-input-group">
+                      <input type="password" id="rw_critic_key" class="rw-input rw-mono" placeholder="sk-..." />
+                      <button type="button" class="rw-icon-btn" id="rw_critic_key_vis" title="显示/隐藏密钥">${ICONS.eye}</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="rw-grid-2">
+                  <div class="rw-field">
+                    <label for="rw_critic_model">模型名称</label>
+                    <div class="rw-input-group">
+                      <input type="text" id="rw_critic_model" class="rw-input rw-mono" placeholder="例如 claude-sonnet-4 / gemini-2.5-pro" list="rw_critic_model_datalist" />
+                      <datalist id="rw_critic_model_datalist"></datalist>
+                      <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_fetch_btn">拉取模型</button>
+                    </div>
+                  </div>
+                  <div class="rw-field">
+                    <label for="rw_critic_effort">Reasoning Effort（可选）</label>
+                    <select id="rw_critic_effort" class="rw-select">
+                      <option value="">默认 / 不传</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="rw-grid-3">
+                  <div class="rw-field">
+                    <label for="rw_critic_temp">温度 (Temperature)</label>
+                    <input type="number" id="rw_critic_temp" class="rw-input" min="0" max="2" step="0.05" />
+                  </div>
+                  <div class="rw-field">
+                    <label for="rw_critic_max_tokens">Max Tokens</label>
+                    <input type="number" id="rw_critic_max_tokens" class="rw-input" min="256" max="32000" step="256" />
+                  </div>
+                  <div class="rw-field">
+                    <label for="rw_critic_timeout">超时（秒）</label>
+                    <input type="number" id="rw_critic_timeout" class="rw-input" min="15" max="600" step="10" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="rw-grid-3">
+                <div class="rw-field">
+                  <label for="rw_critic_turns">审稿前文参考轮数</label>
+                  <input type="number" id="rw_critic_turns" class="rw-input" min="0" max="30" />
+                </div>
+                <div class="rw-field">
+                  <label for="rw_critic_common_max">通用最大输出 Tokens</label>
+                  <input type="number" id="rw_critic_common_max" class="rw-input" min="512" max="32000" step="256" />
+                </div>
+                <div class="rw-field">
+                  <label for="rw_critic_common_timeout">通用请求超时（秒）</label>
+                  <input type="number" id="rw_critic_common_timeout" class="rw-input" min="15" max="600" step="10" />
+                </div>
+              </div>
+
+              ${makeSwitchRow('rw_critic_review_confirm', '审稿完成后先弹窗确认，再发给重写模型', '开启后可审阅、删改独立审稿模型给出的批注，确认满意再开始写新正文')}
+              ${makeSwitchRow('rw_critic_inc_card', '审稿时附带角色卡与玩家人设摘要', '帮助审稿模型判断人物是否 OOC 或违背设定')}
+              ${makeSwitchRow('rw_critic_inc_world', '审稿时附带当前激活的扩展上下文 / 世界书摘要', '防止审稿模型误判世界观设定与剧情前提')}
+              ${makeSwitchRow('rw_critic_inc_base', '传递给重写模型时额外附上原始修改意见全文', '默认关闭：只传审稿模型浓缩后的具体批注，避免上下文过长')}
+
+              <details class="rw-details">
+                <summary>
+                  <span>审稿人系统提示词与二阶段交接模板（展开编辑）</span>
+                  <span class="rw-pill">支持 Prompt Lab 优化</span>
+                </summary>
+                <div class="rw-details-body">
+                  <div class="rw-field">
+                    <div class="rw-row-between">
+                      <label for="rw_critic_sys_prompt">审稿人系统提示词（Critic System Prompt）</label>
+                      <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_reset_sys">恢复默认</button>
+                    </div>
+                    <textarea id="rw_critic_sys_prompt" class="rw-textarea" rows="8"></textarea>
+                  </div>
+                  <div class="rw-field">
+                    <div class="rw-row-between">
+                      <label for="rw_critic_handoff">审稿 → 重写交接模板（占位符：{{critique}}、{{quickBlock}}、{{baseFeedback}}）</label>
+                      <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_reset_handoff">恢复默认</button>
+                    </div>
+                    <textarea id="rw_critic_handoff" class="rw-textarea" rows="6"></textarea>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <!-- 阶段 2: 重写执行模型 -->
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">阶段 2 · 重写执行模型（Rewriter）</div>
+                  <div class="rw-card-desc">用于实际生成重写后正文（一体化模式也使用此路由）。留空则沿用首轮对话连接与模型。</div>
+                </div>
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_refresh_btn">刷新可用模型</button>
+              </div>
+              <div class="rw-grid-2">
+                <div class="rw-field">
+                  <label for="rw_rewriter_profile">重写专用连接配置（聊天补全）</label>
+                  <select id="rw_rewriter_profile" class="rw-select"></select>
+                </div>
+                <div class="rw-field">
+                  <label for="rw_rewriter_model">重写专用模型型号（留空沿用配置默认）</label>
+                  <input type="text" id="rw_rewriter_model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="留空表示使用所选配置的默认模型" />
+                  <datalist id="rw_rewriter_model_list"></datalist>
+                </div>
+              </div>
+              <div class="rw-card-desc" id="rw_rewriter_route_hint"></div>
+            </div>
+
+            <!-- AI 对比与提示词优化模型 -->
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">AI 版本对比 & 提示词优化模型（Analyzer）</div>
+                  <div class="rw-card-desc">用于「版本对比 AI 评析」与「提示词迭代工坊」。默认直接跟随独立审稿模型配置。</div>
+                </div>
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_analyzer_test_btn">测试分析模型连通</button>
+              </div>
+              <div class="rw-grid-2">
+                <div class="rw-field">
+                  <label for="rw_analyzer_api_mode">分析模型通道</label>
+                  <select id="rw_analyzer_api_mode" class="rw-select">
+                    <option value="same_as_critic">跟随独立审稿模型（推荐）</option>
+                    <option value="connection_profile">酒馆连接配置（Connection Profile）</option>
+                    <option value="custom_openai">独立 OpenAI 兼容 API</option>
+                    <option value="same_as_main">复用当前主 API</option>
+                  </select>
+                </div>
+                <div class="rw-field" id="rw_analyzer_profile_wrap" style="display:none;">
+                  <label for="rw_analyzer_profile_id">选择连接配置</label>
+                  <select id="rw_analyzer_profile_id" class="rw-select"></select>
+                </div>
+              </div>
+              <div id="rw_analyzer_custom_wrap" style="display:none; flex-direction:column; gap:10px;">
+                <div class="rw-grid-2">
+                  <div class="rw-field">
+                    <label for="rw_analyzer_url">API Base URL</label>
+                    <input type="text" id="rw_analyzer_url" class="rw-input rw-mono" placeholder="https://api.example.com/v1" />
+                  </div>
+                  <div class="rw-field">
+                    <label for="rw_analyzer_key">API Key</label>
+                    <input type="password" id="rw_analyzer_key" class="rw-input rw-mono" placeholder="sk-..." />
+                  </div>
+                </div>
+                <div class="rw-grid-2">
+                  <div class="rw-field">
+                    <label for="rw_analyzer_model">模型名称</label>
+                    <div class="rw-input-group">
+                      <input type="text" id="rw_analyzer_model" class="rw-input rw-mono" list="rw_analyzer_model_datalist" placeholder="输入或拉取模型" />
+                      <datalist id="rw_analyzer_model_datalist"></datalist>
+                      <button type="button" class="rw-btn rw-btn-sm" id="rw_analyzer_fetch_btn">拉取模型</button>
+                    </div>
+                  </div>
+                  <div class="rw-field">
+                    <label for="rw_analyzer_temp">温度</label>
+                    <input type="number" id="rw_analyzer_temp" class="rw-input" min="0" max="2" step="0.05" />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB 3: 版本对比与 AI 审析 -->
+          <section class="rw-page" data-page="diff">
+            <div class="rw-card">
+              <div class="rw-row-between">
+                <div class="rw-field" style="flex:1; min-width:220px;">
+                  <label for="rw_diff_floor">选择聊天楼层</label>
+                  <select id="rw_diff_floor" class="rw-select"></select>
+                </div>
+                <div class="rw-row" style="align-self:flex-end;">
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_diff_refresh_btn">刷新楼层</button>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_diff_first_last_btn">初稿 vs 最新</button>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_diff_swap_btn">对调 A / B</button>
+                </div>
+              </div>
+
+              <div class="rw-grid-2">
+                <div class="rw-field">
+                  <label for="rw_diff_base">基准稿（版本 A · 如初稿）</label>
+                  <select id="rw_diff_base" class="rw-select"></select>
+                </div>
+                <div class="rw-field">
+                  <label for="rw_diff_target">对比稿（版本 B · 如二版 / 三版）</label>
+                  <select id="rw_diff_target" class="rw-select"></select>
+                </div>
+              </div>
+
+              <div class="rw-row-between">
+                <div class="rw-segmented" id="rw_diff_view_seg">
+                  <button type="button" class="rw-seg-btn is-active" data-view="inline">合并高亮</button>
+                  <button type="button" class="rw-seg-btn" data-view="split">双栏对照</button>
+                </div>
+                <div class="rw-row">
+                  <label class="rw-chip-btn" style="display:inline-flex;align-items:center;gap:6px;">
+                    <input type="checkbox" id="rw_diff_strip_analysis" checked />
+                    <span>剥离 &lt;pre&gt;/思考标签只看正文</span>
+                  </label>
+                  <label class="rw-chip-btn" style="display:inline-flex;align-items:center;gap:6px;">
+                    <input type="checkbox" id="rw_diff_fold_equal" />
+                    <span>折叠未改动段落</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="rw-diff-stats" id="rw_diff_stats"></div>
+              <div class="rw-diff-container" id="rw_diff_canvas"></div>
+
+              <details class="rw-details" id="rw_diff_critique_box" style="display:none;">
+                <summary>
+                  <span id="rw_diff_critique_summary">查看本版关联的审稿意见 / 分析</span>
+                  <span class="rw-pill rw-pill-info" id="rw_diff_critique_badge">审稿记录</span>
+                </summary>
+                <div class="rw-details-body">
+                  <pre class="rw-pre" id="rw_diff_critique_text"></pre>
+                </div>
+              </details>
+            </div>
+
+            <!-- AI 深度对比评估 -->
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">AI 深度对比评析</div>
+                  <div class="rw-card-desc">让 AI 精读两版正文与字级变动，客观评判改得好的地方、漏改/改坏的问题，并给出下轮微调与提示词改进线索。</div>
+                </div>
+                <span class="rw-pill rw-pill-info" id="rw_diff_ai_model_pill">分析模型</span>
+              </div>
+
+              <div class="rw-field">
+                <label for="rw_diff_ai_focus">本次评测侧重点（可选）</label>
+                <input type="text" id="rw_diff_ai_focus" class="rw-input" placeholder="例如：重点看人物台词是否自然、有没有过度描写细节、是否媚主角…" />
+              </div>
+
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-primary" id="rw_diff_ai_run_btn">AI 深度对比这两版</button>
+                <button type="button" class="rw-btn rw-btn-danger" id="rw_diff_ai_abort_btn" style="display:none;">中止分析</button>
+                <button type="button" class="rw-btn rw-btn-ok" id="rw_diff_apply_advice_btn" style="display:none;">将下轮建议填入即时意见并再写一版</button>
+                <button type="button" class="rw-btn" id="rw_diff_send_lab_btn" style="display:none;">带入提示词优化工坊 →</button>
+              </div>
+
+              <div id="rw_diff_ai_output">
+                <div class="rw-empty">选好要对比的两版正文后，点击上方「AI 深度对比这两版」即可获得深度评析。</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB 4: 提示词迭代工坊 -->
+          <section class="rw-page" data-page="promptlab">
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">基于对比发现 · AI 反哺优化重写提示词</div>
+                  <div class="rw-card-desc">将版本对比中暴露的不足（或你的主观痛点）喂给 AI，精准修补修改意见条目或审稿系统提示词。</div>
+                </div>
+                <span class="rw-pill rw-pill-info" id="rw_lab_model_pill">优化模型</span>
+              </div>
+
+              <div class="rw-field">
+                <label for="rw_lab_target">选择要改进的提示词目标</label>
+                <select id="rw_lab_target" class="rw-select"></select>
+              </div>
+
+              <div class="rw-grid-2">
+                <div class="rw-field">
+                  <label for="rw_lab_report">版本对比发现的问题（可从对比页一键带入，也可手动粘贴）</label>
+                  <textarea id="rw_lab_report" class="rw-textarea" rows="6" placeholder="在「版本对比 / AI审析」跑完对比后点“带入提示词优化工坊”会自动填充，也可直接粘贴对比发现…"></textarea>
+                </div>
+                <div class="rw-field">
+                  <label for="rw_lab_complaints">你的额外吐槽 / 重点修正方向（可选）</label>
+                  <textarea id="rw_lab_complaints" class="rw-textarea" rows="6" placeholder="例如：总是把台词改得太短太冷漠；还是反复出现喉结滚动、指节发白；希望能把心理活动写得更接地气…"></textarea>
+                </div>
+              </div>
+
+              <details class="rw-details">
+                <summary>
+                  <span>查看当前目标提示词原文</span>
+                  <span class="rw-pill" id="rw_lab_orig_chars">0 字</span>
+                </summary>
+                <div class="rw-details-body">
+                  <pre class="rw-pre" id="rw_lab_orig_preview"></pre>
+                </div>
+              </details>
+
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-primary" id="rw_lab_run_btn">AI 生成改进版提示词</button>
+                <button type="button" class="rw-btn rw-btn-danger" id="rw_lab_abort_btn" style="display:none;">中止生成</button>
+              </div>
+            </div>
+
+            <div class="rw-card" id="rw_lab_result_card" style="display:none;">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">优化方案与提示词 Diff 预览</div>
+                  <div class="rw-card-desc">绿色为新增/补强规则，红色为删减/修正表述。满意后再点击采纳（覆盖前自动存快照可随时回滚）。</div>
+                </div>
+              </div>
+
+              <div class="rw-md" id="rw_lab_diagnosis"></div>
+
+              <div class="rw-field">
+                <label>原提示词 vs 优化版提示词 · 逐字对比</label>
+                <div class="rw-diff-container" id="rw_lab_diff_canvas" style="max-height:320px;"></div>
+              </div>
+
+              <div class="rw-field">
+                <label for="rw_lab_opt_editor">优化版提示词全文（采纳前可直接手工微调）</label>
+                <textarea id="rw_lab_opt_editor" class="rw-textarea" rows="10"></textarea>
+              </div>
+
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-primary" id="rw_lab_apply_overwrite_btn">覆盖更新原目标（自动备份快照）</button>
+                <button type="button" class="rw-btn rw-btn-ok" id="rw_lab_apply_new_btn">另存为新意见条目并启用</button>
+                <button type="button" class="rw-btn" id="rw_lab_copy_btn">复制全文</button>
+              </div>
+            </div>
+
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">提示词历史快照（随时回滚）</div>
+                  <div class="rw-card-desc">每次通过工坊覆盖提示词前都会自动留档，可一键还原。</div>
+                </div>
+              </div>
+              <div id="rw_lab_snapshots"></div>
+            </div>
+          </section>
+
+          <!-- TAB 5: 修改意见仓库 -->
+          <section class="rw-page" data-page="library">
+            <div class="rw-lib-layout">
+              <div class="rw-lib-list-panel">
+                <div class="rw-lib-list-head">
+                  <input type="search" id="rw_lib_search" class="rw-input" placeholder="搜索条目名称或内容…" />
+                  <div class="rw-row">
+                    <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_lib_add_btn">+ 新建</button>
+                    <button type="button" class="rw-btn rw-btn-sm" id="rw_lib_import_btn">导入</button>
+                    <button type="button" class="rw-btn rw-btn-sm" id="rw_lib_export_btn">导出</button>
+                    <input type="file" id="rw_lib_import_file" accept=".json,application/json" style="display:none;" />
+                  </div>
+                </div>
+                <div class="rw-lib-items" id="rw_lib_list"></div>
+              </div>
+
+              <div class="rw-card" id="rw_lib_editor_card" style="min-height:0;">
+                <div class="rw-empty" id="rw_lib_empty_hint">请在左侧选择一个修改意见条目进行编辑，或点击「+ 新建」。</div>
+                <div id="rw_lib_editor_body" style="display:none; flex-direction:column; gap:12px;">
+                  <div class="rw-row-between">
+                    <div class="rw-row">
+                      <button type="button" class="rw-btn rw-btn-sm" id="rw_lib_up_btn">上移</button>
+                      <button type="button" class="rw-btn rw-btn-sm" id="rw_lib_down_btn">下移</button>
+                      <button type="button" class="rw-btn rw-btn-sm" id="rw_lib_dup_btn">复制</button>
+                      <button type="button" class="rw-btn rw-btn-sm rw-btn-danger" id="rw_lib_del_btn">删除</button>
+                    </div>
+                    <span class="rw-pill" id="rw_lib_match_pill">状态</span>
+                  </div>
+
+                  <div class="rw-grid-3">
+                    <div class="rw-field" style="grid-column: span 2;">
+                      <label for="rw_lib_name">条目名称</label>
+                      <input type="text" id="rw_lib_name" class="rw-input" />
+                    </div>
+                    <div class="rw-field">
+                      <label for="rw_lib_order">组合序号（越小越靠前）</label>
+                      <input type="number" id="rw_lib_order" class="rw-input" min="-9999" max="9999" />
+                    </div>
+                  </div>
+
+                  <div class="rw-grid-2">
+                    ${makeSwitchRow('rw_lib_enabled', '启用本条目', '停用后不参与任何组合')}
+                    ${makeSwitchRow('rw_lib_always', '全局常驻生效', '关闭后仅在命中下方绑定的预设或角色时生效')}
+                  </div>
+
+                  <div id="rw_lib_bindings_wrap" style="display:flex; flex-direction:column; gap:10px;">
+                    <div class="rw-field">
+                      <label for="rw_lib_match_mode">绑定命中规则</label>
+                      <select id="rw_lib_match_mode" class="rw-select">
+                        <option value="any">任一命中（命中任意已绑定预设或角色即生效）</option>
+                        <option value="all">同时命中（已绑定的预设与角色须同时匹配）</option>
+                      </select>
+                    </div>
+                    <div class="rw-grid-2">
+                      <div class="rw-field">
+                        <label>绑定写作预设</label>
+                        <div class="rw-input-group">
+                          <select id="rw_lib_preset_select" class="rw-select"></select>
+                          <button type="button" class="rw-btn rw-btn-sm" id="rw_lib_add_preset_btn">添加</button>
+                        </div>
+                        <div class="rw-chips-box" id="rw_lib_preset_chips"></div>
+                      </div>
+                      <div class="rw-field">
+                        <label>绑定角色卡</label>
+                        <div class="rw-input-group">
+                          <select id="rw_lib_char_select" class="rw-select"></select>
+                          <button type="button" class="rw-btn rw-btn-sm" id="rw_lib_add_char_btn">添加</button>
+                        </div>
+                        <div class="rw-chips-box" id="rw_lib_char_chips"></div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="rw-field">
+                    <div class="rw-row-between">
+                      <label for="rw_lib_content">修改意见正文内容</label>
+                      <span class="rw-ver-tag" id="rw_lib_char_count">0 字</span>
+                    </div>
+                    <textarea id="rw_lib_content" class="rw-textarea" rows="11"></textarea>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- TAB 6: 审校历史与外观 -->
+          <section class="rw-page" data-page="history">
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">界面外观与工作台入口</div>
+                  <div class="rw-card-desc">类似剧情导演的独立工作台，支持 Shadow DOM 完整隔离与多入口快捷唤起（也可用 /rewrite 命令）。</div>
+                </div>
+              </div>
+              <div class="rw-field">
+                <label for="rw_ui_theme">工作台视觉主题</label>
+                <select id="rw_ui_theme" class="rw-select">
+                  <option value="studio">深空靛蓝 × 琥珀金（Studio Monitor）</option>
+                  <option value="paper">暖砂纸墨 × 勃艮第红（Script Paper）</option>
+                  <option value="slate">暗夜石墨 × 翡翠绿（Slate Console）</option>
+                </select>
+              </div>
+              ${makeSwitchRow('rw_ui_topbar', '在酒馆顶部设置栏显示快捷入口图标', '点击顶栏羽毛笔图标即可随时打开独立审校工作台')}
+              ${makeSwitchRow('rw_ui_orb', '显示右下角悬浮球入口', '适合喜欢随时唤起工作台的桌面或大屏用户')}
+            </div>
+
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">当前聊天的审校与重写记录</div>
+                  <div class="rw-card-desc">每次同楼重写都会归档所用模式、模型、耗时与独立审稿模型的批注，随时可回看或跳转对比。</div>
+                </div>
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_hist_refresh_btn">刷新记录</button>
+              </div>
+              <div id="rw_hist_list"></div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+  </div>
+
+  <div id="rw_dialog_host"></div>
+</div>`;
+}
+
+export function createWorkbenchUI({
+    getSettings,
+    saveSettings,
+    getView,
+    getMultiVersionFloors,
+    getRevisionHistory,
+    savePromptSnapshot,
+    restorePromptSnapshot,
+    onVersions,
+    onRewrite,
+    onCancelJob,
+    onApplyQuickAndRewrite,
+    onJump,
+    getRouting,
+    onRoute,
+    onRefreshModels,
+    onAuto,
+    onQuickChange,
+    onLibraryChange,
+    onMutation,
+    getDefaults,
+}) {
+    let shadowRoot = null;
+    let isOpen = false;
+    let activeTab = 'overview';
+    let disposed = false;
+    let pressedOnOverlay = false;
+
+    let topbarTimer = null;
+    let menuTimer = null;
+    let drawerTimer = null;
+    let escHandler = null;
+    let observer = null;
+    let chatResizeObserver = null;
+    let bar = null;
+    let shown = null;
+    let clock = null;
+    let poll = null;
+    let frame = null;
+    let inlineNetworkLabel = null;
+    let wasBusy = false;
+
+    // Diff & AI Analyzer state
+    let diffState = {
+        floorIndex: null,
+        baseSwipe: 0,
+        targetSwipe: 1,
+        viewMode: 'inline',
+        stripAnalysis: true,
+        foldUnchanged: false,
+        lastDiff: null,
+        lastReport: null,
+        lastDigest: '',
+        aiAbort: null,
+    };
+
+    // Prompt Lab state
+    let labState = {
+        targetKey: '',
+        optimizedText: '',
+        diagnosis: '',
+        originalText: '',
+        abort: null,
+    };
+
+    // Library editor state
+    let selectedLibId = '';
+
+    const q = id => shadowRoot?.getElementById(id) ?? null;
+
+    function applyTheme(themeId) {
+        const theme = THEMES.find(t => t.id === themeId) || THEMES[0];
+        const root = q('rw_root');
+        if (root) root.dataset.theme = theme.id;
+        const btn = q('rw_theme_btn');
+        if (btn) btn.textContent = `主题：${theme.label}`;
+        const mBtn = q('rw_mobile_theme_btn');
+        if (mBtn) mBtn.textContent = theme.label;
+        const sel = q('rw_ui_theme');
+        if (sel && sel.value !== theme.id) sel.value = theme.id;
+    }
+
+    function switchTab(tab) {
+        if (!TAB_META[tab]) tab = 'overview';
+        activeTab = tab;
+        shadowRoot?.querySelectorAll('.rw-nav-btn').forEach(btn => {
+            btn.classList.toggle('is-active', btn.dataset.tab === tab);
+        });
+        shadowRoot?.querySelectorAll('.rw-page').forEach(page => {
+            page.classList.toggle('is-active', page.dataset.page === tab);
+        });
+        const title = q('rw_stage_title');
+        const sub = q('rw_stage_sub');
+        if (title) title.textContent = TAB_META[tab].title;
+        if (sub) sub.textContent = TAB_META[tab].sub;
+
+        if (tab === 'overview') renderOverview();
+        else if (tab === 'models') renderModelsTab();
+        else if (tab === 'diff') renderDiffTab();
+        else if (tab === 'promptlab') renderPromptLabTab();
+        else if (tab === 'library') renderLibraryTab();
+        else if (tab === 'history') renderHistoryTab();
+    }
+
+    function openWorkbench(tab = null, opts = {}) {
+        ensureShadowWorkbench();
+        if (tab) activeTab = tab;
+        if (opts.floorIndex != null) {
+            diffState.floorIndex = opts.floorIndex;
+            diffState.baseSwipe = opts.baseSwipe ?? 0;
+            diffState.targetSwipe = opts.targetSwipe ?? null;
+        }
+        isOpen = true;
+        const overlay = q('rw_overlay');
+        if (overlay) {
+            overlay.style.visibility = '';
+            overlay.style.pointerEvents = '';
+            overlay.classList.add('is-open');
+        }
+        sync();
+        switchTab(activeTab);
+    }
+
+    function closeWorkbench() {
+        isOpen = false;
+        const overlay = q('rw_overlay');
+        if (overlay) {
+            overlay.classList.remove('is-open');
+            setTimeout(() => {
+                if (!isOpen && overlay) {
+                    overlay.style.visibility = 'hidden';
+                    overlay.style.pointerEvents = 'none';
+                }
+            }, 220);
+        }
+    }
+
+    function closeDialog() {
+        const host = q('rw_dialog_host');
+        if (host) host.innerHTML = '';
+    }
+
+    function openDialog(title, bodyHtml, buttons = []) {
+        ensureShadowWorkbench();
+        const host = q('rw_dialog_host');
+        if (!host) return;
+        host.innerHTML = `
+          <div class="rw-dialog-backdrop" id="rw_dialog_backdrop">
+            <div class="rw-dialog" role="dialog" aria-modal="true">
+              <div class="rw-dialog-head">
+                <span>${escapeHtml(title)}</span>
+                <button type="button" class="rw-icon-btn rw-dialog-close" id="rw_dialog_x">${ICONS.close}</button>
+              </div>
+              <div class="rw-dialog-body">${bodyHtml}</div>
+              <div class="rw-dialog-foot" id="rw_dialog_foot"></div>
+            </div>
+          </div>`;
+        const foot = q('rw_dialog_foot');
+        const cancelAction = buttons.find(b => b.isCancel)?.onClick ?? closeDialog;
+        q('rw_dialog_x')?.addEventListener('click', () => cancelAction());
+        for (const def of buttons) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `rw-btn ${def.className || ''}`.trim();
+            btn.textContent = def.label;
+            btn.addEventListener('click', () => def.onClick?.());
+            foot?.appendChild(btn);
+        }
+    }
+
+    /**
+     * Interactive review modal used in dual-model mode when `reviewBeforeRewrite` is enabled.
+     */
+    function confirmCritique({ critique, modelLabel, elapsedMs, draftText }) {
+        return new Promise(resolve => {
+            let settled = false;
+            const finish = res => {
+                if (settled) return;
+                settled = true;
+                closeDialog();
+                resolve(res);
+            };
+            const body = `
+              <div class="rw-row-between">
+                <span class="rw-pill rw-pill-accent">审稿模型：${escapeHtml(modelLabel || '独立审稿')}</span>
+                <span class="rw-pill">审稿耗时 ${escapeHtml(formatDuration(elapsedMs))}</span>
+              </div>
+              <div class="rw-card-desc">你可以直接删改下方审稿意见，点击「按此意见开始重写」后将交给阶段 2 重写模型执行同楼重写。</div>
+              <textarea id="rw_confirm_critique_ta" class="rw-textarea" rows="13">${escapeHtml(critique)}</textarea>
+              <details class="rw-details">
+                <summary><span>展开对照原初稿</span><span class="rw-pill">${String(draftText || '').length} 字</span></summary>
+                <div class="rw-details-body"><pre class="rw-pre">${escapeHtml(draftText || '')}</pre></div>
+              </details>`;
+            openDialog('独立审稿意见确认（阶段 1 → 阶段 2）', body, [
+                { label: '取消本次重写', isCancel: true, onClick: () => finish({ confirmed: false }) },
+                {
+                    label: '按此意见开始重写',
+                    className: 'rw-btn-primary',
+                    onClick: () => {
+                        const text = q('rw_confirm_critique_ta')?.value ?? critique;
+                        finish({ confirmed: true, critique: text });
+                    },
+                },
+            ]);
+        });
+    }
+
+    // ========== TAB 1: OVERVIEW ==========
+    function renderOverview() {
+        const cfg = getSettings();
+        const v = getView();
+        const route = getRouting();
+        const isDual = cfg.pipelineMode === 'dual';
+
+        const statMode = q('rw_stat_mode');
+        if (statMode) statMode.textContent = isDual ? '双模型分离（独立审稿 → 重写）' : '一体化模式（单模型直改）';
+        const statCritic = q('rw_stat_critic');
+        if (statCritic) statCritic.textContent = isDual ? describeAuxConfig(cfg.critic) : '未启用（当前为一体化模式）';
+        const statRewriter = q('rw_stat_rewriter');
+        if (statRewriter) statRewriter.textContent = route.error || `${route.label} · ${route.model || '默认模型'}`;
+
+        const statusLine = q('rw_ov_status_line');
+        if (statusLine) statusLine.textContent = `当前状态：${v.status}`;
+
+        const composed = composedFeedback(cfg);
+        const ctxDesc = q('rw_ov_context_desc');
+        if (ctxDesc) {
+            const p = composed.context.preset?.name || '未检测到预设';
+            const c = composed.context.character?.name || '未进入单人角色聊';
+            ctxDesc.textContent = `当前写作预设：${p} ｜ 当前角色：${c} ｜ 共命中 ${composed.entries.length} 条意见`;
+        }
+        const pills = q('rw_ov_active_pills');
+        if (pills) {
+            pills.innerHTML = composed.entries.length
+                ? composed.entries.map(e => `<span class="rw-pill rw-pill-accent">#${e.order} ${escapeHtml(e.name)}</span>`).join('')
+                : '<span class="rw-pill rw-pill-danger">当前没有生效的修改意见条目</span>';
+        }
+        const preview = q('rw_ov_feedback_preview');
+        if (preview) {
+            preview.textContent = composed.text || '（无生效修改意见，请前往「修改意见仓库」启用至少一条条目）';
+        }
+    }
+
+    // ========== TAB 2: MODELS & PIPELINE ==========
+    function populateAuxProfileSelect(selectEl, currentId) {
+        if (!selectEl) return;
+        const profiles = listAuxConnectionProfiles();
+        selectEl.innerHTML = `<option value="">-- 请选择酒馆连接配置 --</option>`
+            + profiles.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}${p.model ? ` (${escapeHtml(p.model)})` : ''}</option>`).join('');
+        selectEl.value = currentId || '';
+    }
+
+    function renderModelsTab() {
+        const cfg = getSettings();
+        const isDual = cfg.pipelineMode === 'dual';
+        q('rw_mode_unified')?.classList.toggle('is-selected', !isDual);
+        q('rw_mode_dual')?.classList.toggle('is-selected', isDual);
+
+        // Critic config
+        const c = cfg.critic;
+        const cMode = q('rw_critic_api_mode');
+        if (cMode) cMode.value = c.apiMode || 'connection_profile';
+        populateAuxProfileSelect(q('rw_critic_profile_id'), c.profileId);
+
+        const cProfileWrap = q('rw_critic_profile_wrap');
+        const cCustomWrap = q('rw_critic_custom_wrap');
+        if (cProfileWrap) cProfileWrap.style.display = c.apiMode === 'connection_profile' ? '' : 'none';
+        if (cCustomWrap) cCustomWrap.style.display = c.apiMode === 'custom_openai' ? 'flex' : 'none';
+
+        const setVal = (id, val) => { const el = q(id); if (el && el.value !== String(val ?? '')) el.value = String(val ?? ''); };
+        const setChk = (id, val) => { const el = q(id); if (el) el.checked = Boolean(val); };
+
+        setVal('rw_critic_url', c.customApi?.url || '');
+        setVal('rw_critic_key', c.customApi?.key || '');
+        setVal('rw_critic_model', c.customApi?.model || '');
+        setVal('rw_critic_effort', c.customApi?.reasoningEffort || '');
+        setVal('rw_critic_temp', c.customApi?.temperature ?? 0.5);
+        setVal('rw_critic_max_tokens', c.customApi?.maxTokens ?? c.maxTokens ?? 4096);
+        setVal('rw_critic_timeout', c.customApi?.timeoutSec ?? c.timeoutSec ?? 120);
+        setVal('rw_critic_turns', c.contextTurns ?? 6);
+        setVal('rw_critic_common_max', c.maxTokens ?? 4096);
+        setVal('rw_critic_common_timeout', c.timeoutSec ?? 120);
+        setChk('rw_critic_review_confirm', c.reviewBeforeRewrite);
+        setChk('rw_critic_inc_card', c.includeCharCard !== false);
+        setChk('rw_critic_inc_world', c.includeWorldInfo !== false);
+        setChk('rw_critic_inc_base', Boolean(c.includeBaseFeedbackInHandoff));
+        setVal('rw_critic_sys_prompt', c.systemPrompt || '');
+        setVal('rw_critic_handoff', c.handoffTemplate || '');
+
+        // Rewriter routing
+        const route = getRouting();
+        const rwProf = q('rw_rewriter_profile');
+        if (rwProf) {
+            rwProf.innerHTML = `<option value="">沿用当前主对话 API</option>`
+                + (route.profiles || []).map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.api)})</option>`).join('');
+            rwProf.value = cfg.profileId || '';
+        }
+        setVal('rw_rewriter_model', cfg.model || '');
+        const rwList = q('rw_rewriter_model_list');
+        if (rwList) {
+            rwList.innerHTML = (route.models || []).map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join('');
+        }
+        const rwHint = q('rw_rewriter_route_hint');
+        if (rwHint) {
+            rwHint.textContent = route.error
+                ? `注意：${route.error}`
+                : `当前重写解析目标：${route.label} · ${route.model || '默认模型'}（主对话 API：${route.mainSource || '未知'} / ${route.mainModel || '默认'}）`;
+        }
+
+        // Analyzer config
+        const a = cfg.analyzer;
+        const aMode = q('rw_analyzer_api_mode');
+        if (aMode) aMode.value = a.apiMode || 'same_as_critic';
+        populateAuxProfileSelect(q('rw_analyzer_profile_id'), a.profileId);
+        const aProfileWrap = q('rw_analyzer_profile_wrap');
+        const aCustomWrap = q('rw_analyzer_custom_wrap');
+        if (aProfileWrap) aProfileWrap.style.display = a.apiMode === 'connection_profile' ? '' : 'none';
+        if (aCustomWrap) aCustomWrap.style.display = a.apiMode === 'custom_openai' ? 'flex' : 'none';
+        setVal('rw_analyzer_url', a.customApi?.url || '');
+        setVal('rw_analyzer_key', a.customApi?.key || '');
+        setVal('rw_analyzer_model', a.customApi?.model || '');
+        setVal('rw_analyzer_temp', a.customApi?.temperature ?? 0.4);
+    }
+
+    // ========== TAB 3: MULTI-VERSION DIFF & AI COMPARISON ==========
+    function renderDiffTab() {
+        const floors = getMultiVersionFloors();
+        const floorSel = q('rw_diff_floor');
+        const baseSel = q('rw_diff_base');
+        const targetSel = q('rw_diff_target');
+        const statsEl = q('rw_diff_stats');
+        const canvas = q('rw_diff_canvas');
+        const aiModelPill = q('rw_diff_ai_model_pill');
+        if (aiModelPill) aiModelPill.textContent = `分析模型：${describeAuxConfig(resolveAnalyzerConfig(getSettings()))}`;
+
+        if (!floors.length) {
+            if (floorSel) floorSel.innerHTML = '<option value="">当前聊天暂无 AI 回复楼层</option>';
+            if (baseSel) baseSel.innerHTML = '';
+            if (targetSel) targetSel.innerHTML = '';
+            if (statsEl) statsEl.innerHTML = '<span class="rw-pill">暂无版本数据</span>';
+            if (canvas) canvas.innerHTML = '<div class="rw-empty">进入单人角色聊天并生成至少一条回复后，即可在此对比初稿、二版、三版等所有版本。</div>';
+            return;
+        }
+
+        // Pick default floor: preserve current selection if still valid, else latest multi-version floor, else latest floor
+        let floor = floors.find(f => f.index === diffState.floorIndex);
+        if (!floor) {
+            floor = floors.find(f => f.hasMultiple) || floors[0];
+            diffState.floorIndex = floor.index;
+        }
+
+        if (floorSel) {
+            floorSel.innerHTML = floors.map(f =>
+                `<option value="${f.index}">#${f.index} ${escapeHtml(f.name)}（共 ${f.versionCount} 版${f.hasMultiple ? ' · 可对比' : ''}）— ${escapeHtml(f.preview)}</option>`,
+            ).join('');
+            floorSel.value = String(floor.index);
+        }
+
+        const vCount = floor.versions.length;
+        if (diffState.baseSwipe == null || diffState.baseSwipe >= vCount) diffState.baseSwipe = 0;
+        if (diffState.targetSwipe == null || diffState.targetSwipe >= vCount) {
+            diffState.targetSwipe = vCount >= 2 ? vCount - 1 : 0;
+        }
+        if (vCount >= 2 && diffState.baseSwipe === diffState.targetSwipe) {
+            diffState.baseSwipe = 0;
+            diffState.targetSwipe = vCount - 1;
+        }
+
+        const versionOptions = floor.versions.map(v =>
+            `<option value="${v.swipeId}">${escapeHtml(v.label)}${v.isCurrent ? ' [当前显示]' : ''}（${v.text.length}字）</option>`,
+        ).join('');
+        if (baseSel) { baseSel.innerHTML = versionOptions; baseSel.value = String(diffState.baseSwipe); }
+        if (targetSel) { targetSel.innerHTML = versionOptions; targetSel.value = String(diffState.targetSwipe); }
+
+        const baseV = floor.versions[diffState.baseSwipe];
+        const targetV = floor.versions[diffState.targetSwipe];
+        const diffResult = computeTextDiff(baseV?.text || '', targetV?.text || '', {
+            stripAnalysis: diffState.stripAnalysis,
+        });
+        diffState.lastDiff = diffResult;
+        diffState.lastDigest = summarizeChangesForAI(diffResult, 2200);
+
+        const s = diffResult.stats;
+        if (statsEl) {
+            const deltaText = `${s.charDelta >= 0 ? '+' : ''}${s.charDelta} 字`;
+            statsEl.innerHTML = `
+              <span class="rw-pill">字数：${s.baseChars} → ${s.targetChars}（${deltaText}）</span>
+              <span class="rw-pill rw-pill-ok">新增 +${s.addedChars} 字</span>
+              <span class="rw-pill rw-pill-danger">删去 -${s.removedChars} 字</span>
+              <span class="rw-pill rw-pill-accent">综合改写率 ${s.changePercent}%</span>
+              <span class="rw-pill">变动段落 ${s.changedParagraphs}/${s.totalParagraphs}</span>
+              ${diffResult.hadAnalysis ? '<span class="rw-pill rw-pill-info">已剥离分析标签</span>' : ''}`;
+        }
+
+        if (canvas) {
+            canvas.innerHTML = renderDiffHtml(diffResult, {
+                viewMode: diffState.viewMode,
+                foldUnchanged: diffState.foldUnchanged,
+                baseLabel: baseV?.shortLabel || '基准稿',
+                targetLabel: targetV?.shortLabel || '新版稿',
+            });
+        }
+
+        // Associated critique / extracted notes box
+        const critiqueBox = q('rw_diff_critique_box');
+        const critiqueTextEl = q('rw_diff_critique_text');
+        const critiqueSumEl = q('rw_diff_critique_summary');
+        const critiqueBadge = q('rw_diff_critique_badge');
+        const assocCritique = targetV?.revision?.critique || baseV?.revision?.critique || '';
+        const assocNotes = diffResult.targetNotes || diffResult.baseNotes || '';
+        if (critiqueBox && critiqueTextEl) {
+            if (assocCritique || assocNotes) {
+                critiqueBox.style.display = '';
+                const parts = [];
+                if (assocCritique) {
+                    parts.push(`【独立审稿模型批注（${targetV?.revision?.criticModel || '审稿模型'}）】\n${assocCritique}`);
+                }
+                if (assocNotes) {
+                    parts.push(`【正文前附带分析块 (<pre> / <thinking>)】\n${assocNotes}`);
+                }
+                critiqueTextEl.textContent = parts.join('\n\n====================\n\n');
+                if (critiqueSumEl) critiqueSumEl.textContent = assocCritique ? '查看本版独立审稿模型的完整修改意见' : '查看从正文剥离的 <pre> 分析块';
+                if (critiqueBadge) critiqueBadge.textContent = assocCritique ? '双模型审稿单' : '分析块';
+            } else {
+                critiqueBox.style.display = 'none';
+            }
+        }
+    }
+
+    async function handleRunAiComparison() {
+        const floors = getMultiVersionFloors();
+        const floor = floors.find(f => f.index === diffState.floorIndex);
+        if (!floor) {
+            globalThis.toastr?.warning('当前没有可供对比的楼层正文。');
+            return;
+        }
+        const baseV = floor.versions[diffState.baseSwipe];
+        const targetV = floor.versions[diffState.targetSwipe];
+        if (!baseV || !targetV) return;
+        if (baseV.swipeId === targetV.swipeId) {
+            globalThis.toastr?.info('请选择两个不同的版本进行对比（例如初稿 vs 二版）。');
+            return;
+        }
+
+        const runBtn = q('rw_diff_ai_run_btn');
+        const abortBtn = q('rw_diff_ai_abort_btn');
+        const outEl = q('rw_diff_ai_output');
+        const applyBtn = q('rw_diff_apply_advice_btn');
+        const labBtn = q('rw_diff_send_lab_btn');
+
+        diffState.aiAbort?.abort();
+        diffState.aiAbort = new AbortController();
+
+        if (runBtn) { runBtn.disabled = true; runBtn.textContent = 'AI 正在深度比对…'; }
+        if (abortBtn) abortBtn.style.display = '';
+        if (applyBtn) applyBtn.style.display = 'none';
+        if (labBtn) labBtn.style.display = 'none';
+        if (outEl) outEl.innerHTML = '<div class="rw-empty">正在调用分析模型阅读两版正文与字级变动，请稍候…</div>';
+
+        try {
+            const diffResult = diffState.lastDiff || computeTextDiff(baseV.text, targetV.text, { stripAnalysis: diffState.stripAnalysis });
+            const apiConfig = resolveAnalyzerConfig(getSettings());
+            const res = await runAiVersionComparison({
+                apiConfig,
+                baseLabel: baseV.label,
+                baseText: diffResult.baseProse,
+                targetLabel: targetV.label,
+                targetText: diffResult.targetProse,
+                diffResult,
+                feedbackUsed: targetV.revision?.feedbackUsed || composedFeedback(getSettings()).text,
+                critiqueUsed: targetV.revision?.critique || '',
+                customFocus: q('rw_diff_ai_focus')?.value || '',
+                signal: diffState.aiAbort.signal,
+            });
+            diffState.lastReport = res;
+            if (outEl) {
+                outEl.innerHTML = `
+                  <div class="rw-row" style="margin-bottom:8px;">
+                    <span class="rw-pill rw-pill-ok">分析完成 · ${escapeHtml(formatDuration(res.elapsedMs))}</span>
+                    <span class="rw-pill">${escapeHtml(res.modelLabel)}</span>
+                  </div>
+                  <div class="rw-md">${renderSimpleMarkdown(res.displayMarkdown)}</div>`;
+            }
+            if (applyBtn && res.nextAdvice) applyBtn.style.display = '';
+            if (labBtn) labBtn.style.display = '';
+        } catch (err) {
+            if (outEl) outEl.innerHTML = `<div class="rw-empty" style="color:var(--rw-danger);">AI 对比失败：${escapeHtml(err.message)}</div>`;
+            globalThis.toastr?.error(`AI 对比失败：${err.message}`);
+        } finally {
+            diffState.aiAbort = null;
+            if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'AI 深度对比这两版'; }
+            if (abortBtn) abortBtn.style.display = 'none';
+        }
+    }
+
+    // ========== TAB 4: PROMPT LAB ==========
+    function listOptimizationTargets() {
+        const cfg = getSettings();
+        const items = [];
+        for (const entry of sortedEntries(cfg)) {
+            items.push({
+                key: `entry:${entry.id}`,
+                kind: 'feedback_entry',
+                id: entry.id,
+                name: entry.name || '未命名条目',
+                label: `[修改意见条目] #${entry.order} ${entry.name}${entry.enabled ? '' : '（已停用）'}`,
+                content: entry.content || '',
+            });
+        }
+        items.push({
+            key: 'critic_system',
+            kind: 'critic_system',
+            id: '',
+            name: '独立审稿模型 · 系统提示词',
+            label: '[双模型] 独立审稿模型 · 系统提示词',
+            content: cfg.critic.systemPrompt || '',
+        });
+        items.push({
+            key: 'dual_handoff',
+            kind: 'dual_handoff',
+            id: '',
+            name: '双模型 · 审稿转重写交接模板',
+            label: '[双模型] 审稿转重写交接模板',
+            content: cfg.critic.handoffTemplate || '',
+        });
+        return items;
+    }
+
+    function renderPromptLabTab() {
+        const cfg = getSettings();
+        const pill = q('rw_lab_model_pill');
+        if (pill) pill.textContent = `优化模型：${describeAuxConfig(resolveAnalyzerConfig(cfg))}`;
+
+        const targets = listOptimizationTargets();
+        const sel = q('rw_lab_target');
+        if (sel) {
+            sel.innerHTML = targets.map(t => `<option value="${escapeHtml(t.key)}">${escapeHtml(t.label)}</option>`).join('');
+            if (!labState.targetKey || !targets.some(t => t.key === labState.targetKey)) {
+                const activeFirst = composedFeedback(cfg).entries[0];
+                labState.targetKey = activeFirst ? `entry:${activeFirst.id}` : (targets[0]?.key || '');
+            }
+            sel.value = labState.targetKey;
+        }
+
+        const current = targets.find(t => t.key === labState.targetKey) || targets[0];
+        const origPreview = q('rw_lab_orig_preview');
+        const origChars = q('rw_lab_orig_chars');
+        if (origPreview) origPreview.textContent = current?.content || '';
+        if (origChars) origChars.textContent = `${(current?.content || '').length} 字`;
+
+        const newBtn = q('rw_lab_apply_new_btn');
+        if (newBtn) newBtn.style.display = current?.kind === 'feedback_entry' ? '' : 'none';
+
+        renderSnapshotsList();
+    }
+
+    function renderSnapshotsList() {
+        const box = q('rw_lab_snapshots');
+        if (!box) return;
+        const snaps = getSettings().promptSnapshots || [];
+        if (!snaps.length) {
+            box.innerHTML = '<div class="rw-empty">暂无历史快照。每次覆盖更新提示词时都会自动保留一份备份。</div>';
+            return;
+        }
+        box.innerHTML = snaps.map(s => `
+          <details class="rw-details" style="margin-bottom:8px;">
+            <summary>
+              <span>${escapeHtml(s.targetName)} · ${escapeHtml(formatTimeShort(s.createdAt))}</span>
+              <span class="rw-row">
+                <span class="rw-pill">${s.previousContent.length} 字</span>
+                <button type="button" class="rw-btn rw-btn-sm rw-btn-ok" data-restore-snap="${escapeHtml(s.id)}">恢复此版本</button>
+              </span>
+            </summary>
+            <div class="rw-details-body">
+              ${s.note ? `<div class="rw-card-desc">备注：${escapeHtml(s.note)}</div>` : ''}
+              <pre class="rw-pre">${escapeHtml(s.previousContent)}</pre>
+            </div>
+          </details>`).join('');
+
+        box.querySelectorAll('[data-restore-snap]').forEach(btn => {
+            btn.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                const res = restorePromptSnapshot(btn.dataset.restoreSnap);
+                if (res.ok) {
+                    globalThis.toastr?.success(`已还原「${res.snapshot.targetName}」至备份版本。`);
+                    onLibraryChange?.();
+                    renderPromptLabTab();
+                } else {
+                    globalThis.toastr?.warning(res.reason || '恢复失败');
+                }
+            });
+        });
+    }
+
+    async function handleRunPromptOptimize() {
+        const targets = listOptimizationTargets();
+        const current = targets.find(t => t.key === labState.targetKey);
+        if (!current) {
+            globalThis.toastr?.warning('请先选择一个需要优化的目标提示词。');
+            return;
+        }
+        const report = q('rw_lab_report')?.value?.trim() || '';
+        const complaints = q('rw_lab_complaints')?.value?.trim() || '';
+        if (!report && !complaints) {
+            globalThis.toastr?.info('请先带入一份版本对比报告，或在右侧写明你想改进的问题。');
+            return;
+        }
+
+        const runBtn = q('rw_lab_run_btn');
+        const abortBtn = q('rw_lab_abort_btn');
+        const resultCard = q('rw_lab_result_card');
+
+        labState.abort?.abort();
+        labState.abort = new AbortController();
+        if (runBtn) { runBtn.disabled = true; runBtn.textContent = 'AI 正在诊断并优化提示词…'; }
+        if (abortBtn) abortBtn.style.display = '';
+
+        try {
+            const apiConfig = resolveAnalyzerConfig(getSettings());
+            const res = await runAiPromptOptimization({
+                apiConfig,
+                targetName: current.name,
+                targetKind: current.kind,
+                currentPrompt: current.content,
+                comparisonReport: report,
+                userComplaints: complaints,
+                diffDigest: diffState.lastDigest || '',
+                signal: labState.abort.signal,
+            });
+            labState.originalText = current.content;
+            labState.diagnosis = res.diagnosis;
+            labState.optimizedText = res.optimizedPrompt;
+
+            if (resultCard) resultCard.style.display = '';
+            const diagEl = q('rw_lab_diagnosis');
+            if (diagEl) {
+                diagEl.innerHTML = renderSimpleMarkdown(res.diagnosis || 'AI 已生成改进版提示词，请结合下方逐字对比审阅。');
+            }
+            const editor = q('rw_lab_opt_editor');
+            if (editor) editor.value = res.optimizedPrompt;
+
+            const promptDiff = computeTextDiff(current.content, res.optimizedPrompt, { stripAnalysis: false });
+            const diffCanvas = q('rw_lab_diff_canvas');
+            if (diffCanvas) {
+                diffCanvas.innerHTML = renderDiffHtml(promptDiff, {
+                    viewMode: 'inline',
+                    foldUnchanged: false,
+                    baseLabel: '原提示词',
+                    targetLabel: '优化版',
+                });
+            }
+            globalThis.toastr?.success(`提示词优化草案已生成 (${formatDuration(res.elapsedMs)})`);
+        } catch (err) {
+            globalThis.toastr?.error(`提示词优化失败：${err.message}`);
+        } finally {
+            labState.abort = null;
+            if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'AI 生成改进版提示词'; }
+            if (abortBtn) abortBtn.style.display = 'none';
+        }
+    }
+
+    function applyOptimizedPrompt(mode = 'overwrite') {
+        const cfg = getSettings();
+        const targets = listOptimizationTargets();
+        const current = targets.find(t => t.key === labState.targetKey);
+        const nextText = (q('rw_lab_opt_editor')?.value || '').trim();
+        if (!current || !nextText) {
+            globalThis.toastr?.warning('优化版提示词内容为空。');
+            return;
+        }
+
+        if (mode === 'new' && current.kind === 'feedback_entry') {
+            const origEntry = cfg.feedbackEntries.find(e => e.id === current.id);
+            const created = normalizeEntry({
+                ...(origEntry ? structuredClone(origEntry) : {}),
+                id: entryId(),
+                name: `${current.name}（AI迭代版）`,
+                content: nextText,
+                enabled: true,
+            });
+            cfg.feedbackEntries.push(created);
+            if (origEntry) origEntry.enabled = false;
+            saveSettings();
+            onLibraryChange?.();
+            globalThis.toastr?.success(`已另存为「${created.name}」并自动启用（旧条目已停用）。`);
+            renderPromptLabTab();
+            return;
+        }
+
+        savePromptSnapshot({
+            targetKind: current.kind,
+            targetId: current.id,
+            targetName: current.name,
+            previousContent: current.content,
+            note: 'Prompt Lab AI 迭代前自动备份',
+        });
+
+        if (current.kind === 'critic_system') {
+            cfg.critic.systemPrompt = nextText;
+        } else if (current.kind === 'dual_handoff') {
+            cfg.critic.handoffTemplate = nextText;
+        } else if (current.kind === 'feedback_entry') {
+            const entry = cfg.feedbackEntries.find(e => e.id === current.id);
+            if (entry) entry.content = nextText;
+        }
+        saveSettings();
+        onLibraryChange?.();
+        globalThis.toastr?.success(`已更新「${current.name}」（原版已存入下方历史快照）。`);
+        renderPromptLabTab();
+    }
+
+    // ========== TAB 5: FEEDBACK LIBRARY ==========
+    function renderLibraryTab() {
+        const cfg = getSettings();
+        const ordered = sortedEntries(cfg);
+        const query = (q('rw_lib_search')?.value || '').trim().toLowerCase();
+        const ctx = bindingContext();
+        const filtered = query
+            ? ordered.filter(e => `${e.name} ${e.content}`.toLowerCase().includes(query))
+            : ordered;
+
+        if (!selectedLibId || !ordered.some(e => e.id === selectedLibId)) {
+            selectedLibId = filtered[0]?.id || ordered[0]?.id || '';
+        }
+
+        const listEl = q('rw_lib_list');
+        if (listEl) {
+            if (!filtered.length) {
+                listEl.innerHTML = '<div class="rw-empty">没有匹配的意见条目</div>';
+            } else {
+                listEl.innerHTML = filtered.map(e => {
+                    const m = matchEntry(e, ctx);
+                    const pillCls = m.active ? 'rw-pill-ok' : (e.enabled ? '' : 'rw-pill-danger');
+                    return `
+                      <div class="rw-lib-item ${e.id === selectedLibId ? 'is-selected' : ''}" data-lib-id="${escapeHtml(e.id)}">
+                        <div class="rw-lib-item-top">
+                          <span class="rw-lib-item-name">${escapeHtml(e.name || '未命名')}</span>
+                          <span class="rw-pill ${pillCls}">${escapeHtml(m.reason)}</span>
+                        </div>
+                        <div class="rw-lib-item-meta">
+                          <span>序号 #${e.order}</span>
+                          <span>·</span>
+                          <span>${(e.content || '').length} 字</span>
+                        </div>
+                      </div>`;
+                }).join('');
+
+                listEl.querySelectorAll('[data-lib-id]').forEach(el => {
+                    el.addEventListener('click', () => {
+                        selectedLibId = el.dataset.libId;
+                        renderLibraryTab();
+                    });
+                });
+            }
+        }
+
+        const entry = ordered.find(e => e.id === selectedLibId);
+        const emptyHint = q('rw_lib_empty_hint');
+        const body = q('rw_lib_editor_body');
+        if (!entry) {
+            if (emptyHint) emptyHint.style.display = '';
+            if (body) body.style.display = 'none';
+            return;
+        }
+        if (emptyHint) emptyHint.style.display = 'none';
+        if (body) body.style.display = 'flex';
+
+        const m = matchEntry(entry, ctx);
+        const pill = q('rw_lib_match_pill');
+        if (pill) {
+            pill.textContent = m.active ? `当前生效 · ${m.reason}` : `当前未生效 · ${m.reason}`;
+            pill.className = `rw-pill ${m.active ? 'rw-pill-ok' : ''}`;
+        }
+
+        const setV = (id, val) => { const el = q(id); if (el && el.value !== String(val ?? '')) el.value = String(val ?? ''); };
+        setV('rw_lib_name', entry.name);
+        setV('rw_lib_order', entry.order);
+        const en = q('rw_lib_enabled'); if (en) en.checked = entry.enabled !== false;
+        const alw = q('rw_lib_always'); if (alw) alw.checked = entry.always === true;
+        const bWrap = q('rw_lib_bindings_wrap'); if (bWrap) bWrap.style.display = entry.always ? 'none' : 'flex';
+        setV('rw_lib_match_mode', entry.match === 'all' ? 'all' : 'any');
+        setV('rw_lib_content', entry.content);
+        const cc = q('rw_lib_char_count'); if (cc) cc.textContent = `${(entry.content || '').length} 字`;
+
+        const catalog = bindingCatalog();
+        const pSel = q('rw_lib_preset_select');
+        if (pSel) {
+            pSel.innerHTML = `<option value="">选择预设…</option>`
+                + catalog.presets.map(p => `<option value="${escapeHtml(presetKey(p))}">${escapeHtml(p.name)}</option>`).join('');
+        }
+        const cSel = q('rw_lib_char_select');
+        if (cSel) {
+            cSel.innerHTML = `<option value="">选择角色卡…</option>`
+                + catalog.characters.map(c => `<option value="${escapeHtml(c.avatar)}">${escapeHtml(c.name)}</option>`).join('');
+        }
+
+        const pChips = q('rw_lib_preset_chips');
+        if (pChips) {
+            pChips.innerHTML = entry.presets.length
+                ? entry.presets.map(p => `<span class="rw-bind-chip">${escapeHtml(p.name)}<button type="button" data-rm-preset="${escapeHtml(presetKey(p))}">×</button></span>`).join('')
+                : '<span class="rw-ver-tag">未绑定预设</span>';
+            pChips.querySelectorAll('[data-rm-preset]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    entry.presets = entry.presets.filter(p => presetKey(p) !== btn.dataset.rmPreset);
+                    onLibraryChange?.();
+                    renderLibraryTab();
+                });
+            });
+        }
+
+        const cChips = q('rw_lib_char_chips');
+        if (cChips) {
+            cChips.innerHTML = entry.characters.length
+                ? entry.characters.map(c => `<span class="rw-bind-chip">${escapeHtml(c.name)}<button type="button" data-rm-char="${escapeHtml(c.avatar)}">×</button></span>`).join('')
+                : '<span class="rw-ver-tag">未绑定角色</span>';
+            cChips.querySelectorAll('[data-rm-char]').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    entry.characters = entry.characters.filter(c => c.avatar !== btn.dataset.rmChar);
+                    onLibraryChange?.();
+                    renderLibraryTab();
+                });
+            });
+        }
+    }
+
+    // ========== TAB 6: HISTORY & APPEARANCE ==========
+    function renderHistoryTab() {
+        const cfg = getSettings();
+        const topChk = q('rw_ui_topbar'); if (topChk) topChk.checked = cfg.ui.showTopbarButton !== false;
+        const orbChk = q('rw_ui_orb'); if (orbChk) orbChk.checked = Boolean(cfg.ui.showFloatingOrb);
+        applyTheme(cfg.ui.theme);
+
+        const list = q('rw_hist_list');
+        if (!list) return;
+        const records = getRevisionHistory();
+        if (!records.length) {
+            list.innerHTML = '<div class="rw-empty">当前聊天暂无重写记录。完成一轮重写后，审稿批注与耗时将自动归档在此。</div>';
+            return;
+        }
+        list.innerHTML = records.map(r => {
+            const elapsed = r.timing?.finishedAt && r.timing?.rewriteStartedAt
+                ? formatDuration(r.timing.finishedAt - r.timing.rewriteStartedAt)
+                : '-';
+            return `
+              <details class="rw-details" style="margin-bottom:9px;">
+                <summary>
+                  <span>楼层 #${r.floorIndex} · ${escapeHtml(r.versionLabel)}</span>
+                  <span class="rw-row">
+                    <span class="rw-pill ${r.pipelineMode === 'dual' ? 'rw-pill-accent' : ''}">${r.pipelineMode === 'dual' ? '双模型审校' : '一体化'}</span>
+                    <span class="rw-pill">耗时 ${escapeHtml(elapsed)}</span>
+                    <button type="button" class="rw-btn rw-btn-sm" data-goto-diff="${r.floorIndex}" data-orig="${r.originalSwipe}" data-target="${r.swipeId}">对比此版</button>
+                  </span>
+                </summary>
+                <div class="rw-details-body">
+                  <div class="rw-row">
+                    ${r.criticModel ? `<span class="rw-pill rw-pill-info">审稿模型：${escapeHtml(r.criticModel)} (${escapeHtml(formatDuration(r.criticElapsedMs))})</span>` : ''}
+                    ${r.rewriteModel ? `<span class="rw-pill">重写模型：${escapeHtml(r.rewriteModel)}</span>` : ''}
+                    <span class="rw-pill">${r.automatic ? '自动触发' : '手动触发'}</span>
+                  </div>
+                  ${r.critique ? `<div class="rw-field"><label>独立审稿批注</label><pre class="rw-pre">${escapeHtml(r.critique)}</pre></div>` : ''}
+                  <div class="rw-field"><label>重写正文预览</label><div class="rw-card-desc">${escapeHtml(r.preview)}…</div></div>
+                </div>
+              </details>`;
+        }).join('');
+
+        list.querySelectorAll('[data-goto-diff]').forEach(btn => {
+            btn.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                openWorkbench('diff', {
+                    floorIndex: Number(btn.dataset.gotoDiff),
+                    baseSwipe: Number(btn.dataset.orig) || 0,
+                    targetSwipe: Number(btn.dataset.target) || 1,
+                });
+            });
+        });
+    }
+
+    // ========== BIND ALL WORKBENCH EVENTS ==========
+    function bindWorkbenchEvents() {
+        const on = (id, evt, fn) => q(id)?.addEventListener(evt, fn);
+
+        // Close / overlay click
+        const overlay = q('rw_overlay');
+        overlay?.addEventListener('pointerdown', e => { pressedOnOverlay = e.target === overlay; });
+        overlay?.addEventListener('pointerup', e => {
+            if (pressedOnOverlay && e.target === overlay) closeWorkbench();
+            pressedOnOverlay = false;
+        });
+        on('rw_close_btn', 'click', closeWorkbench);
+        on('rw_mobile_close_btn', 'click', closeWorkbench);
+        on('rw_orb', 'click', () => openWorkbench());
+        on('rw_progress_cancel', 'click', () => onCancelJob?.());
+
+        // Sidebar nav
+        q('rw_nav')?.querySelectorAll('.rw-nav-btn').forEach(btn => {
+            btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+        });
+
+        // Theme cycle & select
+        const cycleTheme = () => {
+            const cfg = getSettings();
+            const idx = THEMES.findIndex(t => t.id === cfg.ui.theme);
+            const next = THEMES[(idx + 1) % THEMES.length];
+            cfg.ui.theme = next.id;
+            saveSettings();
+            applyTheme(next.id);
+        };
+        on('rw_theme_btn', 'click', cycleTheme);
+        on('rw_mobile_theme_btn', 'click', cycleTheme);
+        on('rw_ui_theme', 'change', e => {
+            getSettings().ui.theme = e.target.value;
+            saveSettings();
+            applyTheme(e.target.value);
+        });
+        on('rw_ui_topbar', 'change', e => {
+            getSettings().ui.showTopbarButton = e.target.checked;
+            saveSettings();
+            syncTopBarButton(e.target.checked);
+        });
+        on('rw_ui_orb', 'change', e => {
+            getSettings().ui.showFloatingOrb = e.target.checked;
+            saveSettings();
+            syncOrbVisibility(e.target.checked);
+        });
+
+        // Auto rewrite sidebar switch
+        on('rw_auto_toggle', 'change', e => {
+            onAuto(e.target.checked);
+            sync();
+            refresh();
+        });
+
+        // Header & Overview actions
+        const triggerRewrite = () => { closeWorkbench(); void onRewrite(); };
+        on('rw_head_rewrite_btn', 'click', triggerRewrite);
+        on('rw_ov_rewrite_btn', 'click', triggerRewrite);
+        on('rw_ov_toggle_mode_btn', 'click', () => {
+            const cfg = getSettings();
+            cfg.pipelineMode = cfg.pipelineMode === 'dual' ? 'unified' : 'dual';
+            saveSettings();
+            sync();
+            renderOverview();
+            refresh();
+            globalThis.toastr?.info(`已切换至：${cfg.pipelineMode === 'dual' ? '双模型分离模式（独立审稿 → 重写）' : '一体化重写模式'}`);
+        });
+        on('rw_ov_goto_diff_btn', 'click', () => switchTab('diff'));
+        on('rw_ov_goto_lab_btn', 'click', () => switchTab('promptlab'));
+        on('rw_ov_goto_lib_btn', 'click', () => switchTab('library'));
+
+        // Mode cards
+        for (const id of ['rw_mode_unified', 'rw_mode_dual']) {
+            on(id, 'click', e => {
+                const mode = e.currentTarget.dataset.mode;
+                getSettings().pipelineMode = mode;
+                saveSettings();
+                sync();
+                renderModelsTab();
+                refresh();
+            });
+        }
+
+        // Critic config bindings
+        on('rw_critic_api_mode', 'change', e => {
+            getSettings().critic.apiMode = e.target.value;
+            saveSettings();
+            renderModelsTab();
+        });
+        on('rw_critic_profile_id', 'change', e => {
+            getSettings().critic.profileId = e.target.value;
+            saveSettings();
+        });
+        on('rw_critic_key_vis', 'click', () => {
+            const inp = q('rw_critic_key');
+            const btn = q('rw_critic_key_vis');
+            if (!inp) return;
+            const show = inp.type === 'password';
+            inp.type = show ? 'text' : 'password';
+            if (btn) btn.innerHTML = show ? ICONS.eyeOff : ICONS.eye;
+        });
+        const bindCriticCustom = (id, key, isNum = false) => {
+            on(id, 'input', e => {
+                const val = isNum ? Number(e.target.value) : e.target.value;
+                getSettings().critic.customApi[key] = val;
+                if (key === 'maxTokens') getSettings().critic.maxTokens = val;
+                if (key === 'timeoutSec') getSettings().critic.timeoutSec = val;
+                saveSettings();
+            });
+        };
+        bindCriticCustom('rw_critic_url', 'url');
+        bindCriticCustom('rw_critic_key', 'key');
+        bindCriticCustom('rw_critic_model', 'model');
+        bindCriticCustom('rw_critic_temp', 'temperature', true);
+        bindCriticCustom('rw_critic_max_tokens', 'maxTokens', true);
+        bindCriticCustom('rw_critic_timeout', 'timeoutSec', true);
+        on('rw_critic_effort', 'change', e => {
+            getSettings().critic.customApi.reasoningEffort = e.target.value;
+            saveSettings();
+        });
+        on('rw_critic_turns', 'input', e => { getSettings().critic.contextTurns = Math.max(0, Math.min(30, Number(e.target.value) || 0)); saveSettings(); });
+        on('rw_critic_common_max', 'input', e => { getSettings().critic.maxTokens = Number(e.target.value) || 4096; saveSettings(); });
+        on('rw_critic_common_timeout', 'input', e => { getSettings().critic.timeoutSec = Number(e.target.value) || 120; saveSettings(); });
+        on('rw_critic_review_confirm', 'change', e => { getSettings().critic.reviewBeforeRewrite = e.target.checked; saveSettings(); });
+        on('rw_critic_inc_card', 'change', e => { getSettings().critic.includeCharCard = e.target.checked; saveSettings(); });
+        on('rw_critic_inc_world', 'change', e => { getSettings().critic.includeWorldInfo = e.target.checked; saveSettings(); });
+        on('rw_critic_inc_base', 'change', e => { getSettings().critic.includeBaseFeedbackInHandoff = e.target.checked; saveSettings(); });
+        on('rw_critic_sys_prompt', 'input', e => { getSettings().critic.systemPrompt = e.target.value; saveSettings(); });
+        on('rw_critic_handoff', 'input', e => { getSettings().critic.handoffTemplate = e.target.value; saveSettings(); });
+        on('rw_critic_reset_sys', 'click', () => {
+            getSettings().critic.systemPrompt = getDefaults().DEFAULT_CRITIC_SYSTEM_PROMPT;
+            saveSettings();
+            renderModelsTab();
+            globalThis.toastr?.info('已恢复默认审稿人系统提示词');
+        });
+        on('rw_critic_reset_handoff', 'click', () => {
+            getSettings().critic.handoffTemplate = getDefaults().DEFAULT_DUAL_HANDOFF_TEMPLATE;
+            saveSettings();
+            renderModelsTab();
+            globalThis.toastr?.info('已恢复默认二阶段交接模板');
+        });
+
+        on('rw_critic_fetch_btn', 'click', async e => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            btn.textContent = '拉取中…';
+            try {
+                const c = getSettings().critic.customApi;
+                const models = await fetchAuxCustomModels({ url: c.url, key: c.key });
+                const dl = q('rw_critic_model_datalist');
+                if (dl) dl.innerHTML = models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
+                globalThis.toastr?.success(`成功拉取 ${models.length} 个审稿可用模型`);
+            } catch (err) {
+                globalThis.toastr?.error(err.message);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '拉取模型';
+            }
+        });
+
+        on('rw_critic_test_btn', 'click', async e => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            btn.textContent = '测试中…';
+            try {
+                const res = await testAuxConnection(getSettings().critic, '审稿模型连通测试');
+                globalThis.toastr?.success(`审稿模型连通成功 (${formatDuration(res.elapsedMs)})：${res.preview}`);
+            } catch (err) {
+                globalThis.toastr?.error(`审稿模型测试失败：${err.message}`);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '测试审稿模型连通';
+            }
+        });
+
+        // Rewriter routing
+        on('rw_rewriter_profile', 'change', e => {
+            onRoute({ profileId: e.target.value });
+            renderModelsTab();
+        });
+        on('rw_rewriter_model', 'change', e => {
+            onRoute({ model: e.target.value.trim() });
+            renderModelsTab();
+        });
+        on('rw_rewriter_refresh_btn', 'click', async e => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            btn.textContent = '刷新中…';
+            try {
+                await onRefreshModels();
+                renderModelsTab();
+                globalThis.toastr?.success('已刷新重写模型列表');
+            } catch (err) {
+                globalThis.toastr?.warning(err.message);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '刷新可用模型';
+            }
+        });
+
+        // Analyzer config
+        on('rw_analyzer_api_mode', 'change', e => {
+            getSettings().analyzer.apiMode = e.target.value;
+            saveSettings();
+            renderModelsTab();
+        });
+        on('rw_analyzer_profile_id', 'change', e => {
+            getSettings().analyzer.profileId = e.target.value;
+            saveSettings();
+        });
+        on('rw_analyzer_url', 'input', e => { getSettings().analyzer.customApi.url = e.target.value; saveSettings(); });
+        on('rw_analyzer_key', 'input', e => { getSettings().analyzer.customApi.key = e.target.value; saveSettings(); });
+        on('rw_analyzer_model', 'input', e => { getSettings().analyzer.customApi.model = e.target.value; saveSettings(); });
+        on('rw_analyzer_temp', 'input', e => { getSettings().analyzer.customApi.temperature = Number(e.target.value) || 0.4; saveSettings(); });
+        on('rw_analyzer_fetch_btn', 'click', async e => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            try {
+                const a = getSettings().analyzer.customApi;
+                const models = await fetchAuxCustomModels({ url: a.url, key: a.key });
+                const dl = q('rw_analyzer_model_datalist');
+                if (dl) dl.innerHTML = models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
+                globalThis.toastr?.success(`成功拉取 ${models.length} 个分析模型`);
+            } catch (err) {
+                globalThis.toastr?.error(err.message);
+            } finally {
+                btn.disabled = false;
+            }
+        });
+        on('rw_analyzer_test_btn', 'click', async e => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            btn.textContent = '测试中…';
+            try {
+                const res = await testAuxConnection(resolveAnalyzerConfig(getSettings()), '分析模型连通测试');
+                globalThis.toastr?.success(`分析模型连通成功 (${formatDuration(res.elapsedMs)})：${res.preview}`);
+            } catch (err) {
+                globalThis.toastr?.error(`分析模型测试失败：${err.message}`);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '测试分析模型连通';
+            }
+        });
+
+        // Diff controls
+        on('rw_diff_floor', 'change', e => {
+            diffState.floorIndex = Number(e.target.value);
+            diffState.baseSwipe = 0;
+            diffState.targetSwipe = null;
+            renderDiffTab();
+        });
+        on('rw_diff_base', 'change', e => { diffState.baseSwipe = Number(e.target.value); renderDiffTab(); });
+        on('rw_diff_target', 'change', e => { diffState.targetSwipe = Number(e.target.value); renderDiffTab(); });
+        on('rw_diff_refresh_btn', 'click', () => renderDiffTab());
+        on('rw_diff_first_last_btn', 'click', () => {
+            diffState.baseSwipe = 0;
+            diffState.targetSwipe = null;
+            renderDiffTab();
+        });
+        on('rw_diff_swap_btn', 'click', () => {
+            [diffState.baseSwipe, diffState.targetSwipe] = [diffState.targetSwipe, diffState.baseSwipe];
+            renderDiffTab();
+        });
+        q('rw_diff_view_seg')?.querySelectorAll('.rw-seg-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                diffState.viewMode = btn.dataset.view;
+                q('rw_diff_view_seg')?.querySelectorAll('.rw-seg-btn').forEach(b => b.classList.toggle('is-active', b === btn));
+                renderDiffTab();
+            });
+        });
+        on('rw_diff_strip_analysis', 'change', e => { diffState.stripAnalysis = e.target.checked; renderDiffTab(); });
+        on('rw_diff_fold_equal', 'change', e => { diffState.foldUnchanged = e.target.checked; renderDiffTab(); });
+        on('rw_diff_ai_run_btn', 'click', () => void handleRunAiComparison());
+        on('rw_diff_ai_abort_btn', 'click', () => diffState.aiAbort?.abort());
+        on('rw_diff_apply_advice_btn', 'click', () => {
+            const advice = diffState.lastReport?.nextAdvice;
+            if (!advice) return;
+            void onApplyQuickAndRewrite?.(advice, 'append');
+        });
+        on('rw_diff_send_lab_btn', 'click', () => {
+            const rep = diffState.lastReport;
+            const reportTa = q('rw_lab_report');
+            if (reportTa && rep) {
+                reportTa.value = rep.displayMarkdown || rep.raw;
+            }
+            switchTab('promptlab');
+        });
+
+        // Prompt Lab controls
+        on('rw_lab_target', 'change', e => {
+            labState.targetKey = e.target.value;
+            renderPromptLabTab();
+        });
+        on('rw_lab_run_btn', 'click', () => void handleRunPromptOptimize());
+        on('rw_lab_abort_btn', 'click', () => labState.abort?.abort());
+        on('rw_lab_apply_overwrite_btn', 'click', () => applyOptimizedPrompt('overwrite'));
+        on('rw_lab_apply_new_btn', 'click', () => applyOptimizedPrompt('new'));
+        on('rw_lab_copy_btn', 'click', async () => {
+            const txt = q('rw_lab_opt_editor')?.value || '';
+            try {
+                await navigator.clipboard.writeText(txt);
+                globalThis.toastr?.success('已复制优化版提示词全文');
+            } catch {
+                globalThis.toastr?.info('请手动从编辑框全选复制');
+            }
+        });
+        on('rw_lab_opt_editor', 'input', e => {
+            if (!labState.originalText) return;
+            const diff = computeTextDiff(labState.originalText, e.target.value, { stripAnalysis: false });
+            const canvas = q('rw_lab_diff_canvas');
+            if (canvas) canvas.innerHTML = renderDiffHtml(diff, { viewMode: 'inline', foldUnchanged: false });
+        });
+
+        // Feedback Library controls
+        on('rw_lib_search', 'input', () => renderLibraryTab());
+        on('rw_lib_add_btn', 'click', () => {
+            const cfg = getSettings();
+            const created = normalizeEntry({ name: '新修改意见', content: '', order: cfg.feedbackEntries.length + 1, always: true, enabled: true });
+            cfg.feedbackEntries.push(created);
+            selectedLibId = created.id;
+            onLibraryChange?.();
+            renderLibraryTab();
+        });
+        on('rw_lib_export_btn', 'click', () => {
+            const blob = new Blob([JSON.stringify({ version: 1, entries: getSettings().feedbackEntries }, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `auto-rewrite-feedback-library-${Date.now()}.json`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+        on('rw_lib_import_btn', 'click', () => q('rw_lib_import_file')?.click());
+        on('rw_lib_import_file', 'change', async e => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (!file) return;
+            try {
+                const parsed = JSON.parse(await file.text());
+                const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.entries) ? parsed.entries : []);
+                if (!list.length) throw new Error('JSON 中未找到有效的 entries 数组');
+                const cfg = getSettings();
+                for (const raw of list) {
+                    const normalized = normalizeEntry({ ...raw, id: entryId() });
+                    cfg.feedbackEntries.push(normalized);
+                }
+                onLibraryChange?.();
+                renderLibraryTab();
+                globalThis.toastr?.success(`成功追加导入 ${list.length} 条修改意见`);
+            } catch (err) {
+                globalThis.toastr?.error(`导入失败：${err.message}`);
+            }
+        });
+
+        const getSelectedEntry = () => getSettings().feedbackEntries.find(e => e.id === selectedLibId);
+        on('rw_lib_up_btn', 'click', () => { moveEntry(getSettings(), selectedLibId, -1); onLibraryChange?.(); renderLibraryTab(); });
+        on('rw_lib_down_btn', 'click', () => { moveEntry(getSettings(), selectedLibId, 1); onLibraryChange?.(); renderLibraryTab(); });
+        on('rw_lib_dup_btn', 'click', () => {
+            const cur = getSelectedEntry();
+            if (!cur) return;
+            const copy = normalizeEntry({ ...structuredClone(cur), id: entryId(), name: `${cur.name}（副本）` });
+            getSettings().feedbackEntries.push(copy);
+            selectedLibId = copy.id;
+            onLibraryChange?.();
+            renderLibraryTab();
+        });
+        on('rw_lib_del_btn', 'click', () => {
+            const cfg = getSettings();
+            const idx = cfg.feedbackEntries.findIndex(e => e.id === selectedLibId);
+            if (idx < 0) return;
+            cfg.feedbackEntries.splice(idx, 1);
+            selectedLibId = cfg.feedbackEntries[0]?.id || '';
+            onLibraryChange?.();
+            renderLibraryTab();
+        });
+        on('rw_lib_name', 'input', e => { const cur = getSelectedEntry(); if (cur) { cur.name = e.target.value; onLibraryChange?.(); renderLibraryTab(); } });
+        on('rw_lib_order', 'input', e => { const cur = getSelectedEntry(); if (cur) { cur.order = Math.trunc(Number(e.target.value) || 0); onLibraryChange?.(); renderLibraryTab(); } });
+        on('rw_lib_enabled', 'change', e => { const cur = getSelectedEntry(); if (cur) { cur.enabled = e.target.checked; onLibraryChange?.(); renderLibraryTab(); } });
+        on('rw_lib_always', 'change', e => { const cur = getSelectedEntry(); if (cur) { cur.always = e.target.checked; onLibraryChange?.(); renderLibraryTab(); } });
+        on('rw_lib_match_mode', 'change', e => { const cur = getSelectedEntry(); if (cur) { cur.match = e.target.value === 'all' ? 'all' : 'any'; onLibraryChange?.(); renderLibraryTab(); } });
+        on('rw_lib_content', 'input', e => {
+            const cur = getSelectedEntry();
+            if (cur) {
+                cur.content = e.target.value;
+                const cc = q('rw_lib_char_count');
+                if (cc) cc.textContent = `${cur.content.length} 字`;
+                onLibraryChange?.();
+            }
+        });
+        on('rw_lib_add_preset_btn', 'click', () => {
+            const cur = getSelectedEntry();
+            const key = q('rw_lib_preset_select')?.value;
+            if (!cur || !key) return;
+            const found = bindingCatalog().presets.find(p => presetKey(p) === key);
+            if (found && !cur.presets.some(p => presetKey(p) === key)) {
+                cur.presets.push({ api: found.api, name: found.name });
+                onLibraryChange?.();
+                renderLibraryTab();
+            }
+        });
+        on('rw_lib_add_char_btn', 'click', () => {
+            const cur = getSelectedEntry();
+            const avatar = q('rw_lib_char_select')?.value;
+            if (!cur || !avatar) return;
+            const found = bindingCatalog().characters.find(c => c.avatar === avatar);
+            if (found && !cur.characters.some(c => c.avatar === avatar)) {
+                cur.characters.push({ avatar: found.avatar, name: found.name });
+                onLibraryChange?.();
+                renderLibraryTab();
+            }
+        });
+
+        // History refresh
+        on('rw_hist_refresh_btn', 'click', () => renderHistoryTab());
+    }
+
+    // ========== SHADOW DOM & HOST LAUNCHERS ==========
+    function ensureShadowWorkbench() {
+        let host = document.getElementById(HOST_ID);
+        if (host && shadowRoot) return;
+        if (!host) {
+            host = document.createElement('div');
+            host.id = HOST_ID;
+            document.body.appendChild(host);
+        }
+        host.style.setProperty('display', 'contents', 'important');
+        for (const [prop, val] of Object.entries(INHERITED_RESET)) {
+            host.style.setProperty(prop, val, 'important');
+        }
+        shadowRoot = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
+        shadowRoot.textContent = '';
+        guardEditableArrowKeys(shadowRoot);
+
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        const cssUrl = new URL('../workbench.css', import.meta.url);
+        cssUrl.searchParams.set('v', VERSION);
+        link.href = cssUrl.href;
+        shadowRoot.appendChild(link);
+
+        const wrapper = document.createElement('div');
+        wrapper.innerHTML = renderWorkbenchMarkup();
+        shadowRoot.appendChild(wrapper);
+
+        const overlay = q('rw_overlay');
+        if (overlay && !isOpen) {
+            overlay.style.visibility = 'hidden';
+            overlay.style.pointerEvents = 'none';
+        }
+        bindWorkbenchEvents();
+    }
+
+    function syncOrbVisibility(show) {
+        const orb = q('rw_orb');
+        if (orb) orb.style.display = show ? 'flex' : 'none';
+    }
+
+    function syncEntryIndicators() {
+        const cfg = getSettings();
+        const v = getView();
+        const active = Boolean(cfg.auto);
+        const topBtn = document.getElementById(TOPBAR_BTN_ID);
+        if (topBtn) {
+            topBtn.classList.toggle('starw-active', active);
+            topBtn.classList.toggle('starw-busy', v.busy);
+        }
+        const miniDot = document.querySelector(`#${MINI_LAUNCHER_ID} .starw-mini-dot`);
+        if (miniDot) miniDot.classList.toggle('on', active);
+
+        const orbDot = q('rw_orb_dot');
+        if (orbDot) orbDot.classList.toggle('is-on', active);
+
+        const autoToggle = q('rw_auto_toggle');
+        if (autoToggle) autoToggle.checked = active;
+        const autoDot = q('rw_auto_dot');
+        if (autoDot) autoDot.classList.toggle('is-on', active);
+        const autoText = q('rw_auto_text');
+        if (autoText) autoText.textContent = active ? '自动重写已开启' : '自动重写关闭';
+
+        const modeBadge = q('rw_badge_mode');
+        if (modeBadge) modeBadge.textContent = cfg.pipelineMode === 'dual' ? '双模型' : '一体化';
+        const libBadge = q('rw_badge_lib');
+        if (libBadge) libBadge.textContent = String(composedFeedback(cfg).entries.length);
+
+        // Progress capsule for independent critic stage
+        const prog = q('rw_progress');
+        const progText = q('rw_progress_text');
+        if (prog && progText) {
+            const showCritique = v.busy && v.stage === 'critique';
+            prog.style.display = showCritique ? 'flex' : 'none';
+            if (showCritique) progText.textContent = v.status || '正在执行独立审稿…';
+        }
+    }
+
+    function syncTopBarButton(enabled) {
+        if (topbarTimer) { clearInterval(topbarTimer); topbarTimer = null; }
+        if (!enabled) {
+            document.getElementById(TOPBAR_BTN_ID)?.remove();
+            return;
+        }
+        const tryInject = () => {
+            const holder = document.getElementById('top-settings-holder');
+            if (!holder) return false;
+            if (document.getElementById(TOPBAR_BTN_ID)) { syncEntryIndicators(); return true; }
+            const btn = document.createElement('div');
+            btn.id = TOPBAR_BTN_ID;
+            btn.className = 'drawer';
+            btn.innerHTML = `<div class="drawer-toggle"><div class="drawer-icon fa-solid fa-feather-pointed fa-fw closedIcon" title="正文重写 · 审校工作台"></div></div>`;
+            btn.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); openWorkbench(); });
+            const personaBtn = document.getElementById('persona-management-button');
+            if (personaBtn) personaBtn.before(btn);
+            else holder.appendChild(btn);
+            syncEntryIndicators();
+            return true;
+        };
+        if (tryInject()) return;
+        let attempts = 0;
+        topbarTimer = setInterval(() => {
+            if (tryInject() || ++attempts > 60) { clearInterval(topbarTimer); topbarTimer = null; }
+        }, 500);
+    }
+
+    function injectWandMenuEntry() {
+        if (menuTimer) { clearInterval(menuTimer); menuTimer = null; }
+        const tryInject = () => {
+            const menu = document.getElementById('extensionsMenu');
+            if (!menu) return false;
+            if (document.getElementById(MENU_ITEM_ID)) return true;
+            const item = document.createElement('div');
+            item.className = 'extension_container interactable';
+            item.tabIndex = 0;
+            item.innerHTML = `<a id="${MENU_ITEM_ID}" class="list-group-item" href="#" role="button" title="打开正文重写独立工作台"><i class="fa-solid fa-feather-pointed"></i><span>正文重写工作台</span></a>`;
+            item.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                openWorkbench();
+                if (window.jQuery) window.jQuery('#extensionsMenu').hide();
+            });
+            menu.appendChild(item);
+            return true;
+        };
+        if (tryInject()) return;
+        let attempts = 0;
+        menuTimer = setInterval(() => {
+            if (tryInject() || ++attempts > 60) { clearInterval(menuTimer); menuTimer = null; }
+        }, 500);
+    }
+
+    function injectMiniDrawerLauncher() {
+        if (drawerTimer) { clearInterval(drawerTimer); drawerTimer = null; }
+        const tryInject = () => {
+            if (document.getElementById(MINI_LAUNCHER_ID)) return true;
+            const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
+            if (!host) return false;
+            const box = document.createElement('div');
+            box.id = MINI_LAUNCHER_ID;
+            box.className = 'starw-mini-launcher';
+            box.innerHTML = `
+              <div class="starw-mini-launcher-title">
+                <span class="starw-mini-dot"></span>
+                <span>正文重写 · 审校工作台</span>
+              </div>
+              <button type="button" class="menu_button" id="starw_open_workbench_btn">打开工作台</button>`;
+            box.querySelector('#starw_open_workbench_btn')?.addEventListener('click', e => {
+                e.preventDefault();
+                e.stopPropagation();
+                openWorkbench();
+            });
+            host.appendChild(box);
+            syncEntryIndicators();
+            return true;
+        };
+        if (tryInject()) return;
+        let attempts = 0;
+        drawerTimer = setInterval(() => {
+            if (tryInject() || ++attempts > 60) { clearInterval(drawerTimer); drawerTimer = null; }
+        }, 500);
+    }
+
+    // ========== COMPACT CHAT MESSAGE BOTTOM BAR ==========
+    function makeBar() {
+        const root = document.createElement('div');
+        root.className = 'auto-rewrite-footer';
+        root.innerHTML = `
+          <div class="auto-rewrite-bar-row">
+            <button type="button" class="auto-rewrite-btn is-primary" data-rewrite><i class="fa-solid fa-pen-nib"></i><span>重写正文</span></button>
+            <button type="button" class="auto-rewrite-btn" data-quick-toggle title="临时输入本轮即时修改意见"><i class="fa-solid fa-comment-dots"></i><span>即时意见</span><span class="auto-rewrite-quick-dot" data-quick-dot hidden></span></button>
+            <button type="button" class="auto-rewrite-btn" data-jump hidden><i class="fa-solid fa-clock-rotate-left"></i><span>查看原稿</span></button>
+            <button type="button" class="auto-rewrite-btn" data-diff hidden title="打开多版本逐字对比与 AI 审析"><i class="fa-solid fa-code-compare"></i><span>对比</span></button>
+            <span class="auto-rewrite-mode-badge" data-mode-badge title="点击进入流水线与模型配置">一体化</span>
+            <label class="auto-rewrite-auto-label" title="开启后每轮新回复自动重写"><input type="checkbox" data-auto /><span>自动重写</span></label>
+            <button type="button" class="auto-rewrite-btn" data-studio title="打开正文重写独立工作台"><i class="fa-solid fa-sliders"></i><span>工作台</span></button>
+            <span class="auto-rewrite-meta" data-meta hidden>
+              <span class="auto-rewrite-indicator" data-indicator hidden></span>
+              <span data-caption></span>
+              <span data-time hidden></span>
+            </span>
+          </div>
+          <div class="auto-rewrite-quick-box" data-quick-box hidden>
+            <button type="button" class="auto-rewrite-btn" data-quick-mode>追加</button>
+            <textarea class="auto-rewrite-quick-input" data-quick-input rows="1" placeholder="输入即时修改意见…（Ctrl+Enter 立即重写）"></textarea>
+            <button type="button" class="auto-rewrite-btn is-primary" data-quick-run>立即重写</button>
+          </div>`;
+
+        const quickInput = root.querySelector('[data-quick-input]');
+        const resizeQuick = () => {
+            quickInput.style.height = 'auto';
+            quickInput.style.height = `${Math.min(quickInput.scrollHeight + 2, 96)}px`;
+        };
+
+        root.querySelector('[data-rewrite]').addEventListener('click', () => onRewrite(shown?.reply));
+        root.querySelector('[data-quick-toggle]').addEventListener('click', () => {
+            const nextOpen = !shown?.quick?.open;
+            onQuickChange?.({ open: nextOpen });
+            if (nextOpen) requestAnimationFrame(() => { resizeQuick(); quickInput.focus(); });
+        });
+        quickInput.addEventListener('input', () => { resizeQuick(); onQuickChange?.({ text: quickInput.value }); });
+        quickInput.addEventListener('keydown', e => {
+            e.stopPropagation();
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                e.preventDefault();
+                if (!root.querySelector('[data-quick-run]').disabled) onRewrite(shown?.reply);
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                onQuickChange?.({ open: false });
+            }
+        });
+        root.querySelector('[data-quick-mode]').addEventListener('click', () => {
+            onQuickChange?.({ mode: shown?.quick?.mode === 'replace' ? 'append' : 'replace' });
+        });
+        root.querySelector('[data-quick-run]').addEventListener('click', () => onRewrite(shown?.reply));
+        root.querySelector('[data-jump]').addEventListener('click', () => {
+            if (shown?.busy) void onVersions();
+            else onJump(shown?.reply, shown?.link?.target);
+        });
+        root.querySelector('[data-diff]').addEventListener('click', () => {
+            const idx = shown?.reply?.index;
+            openWorkbench('diff', { floorIndex: idx, baseSwipe: 0, targetSwipe: null });
+        });
+        root.querySelector('[data-mode-badge]').addEventListener('click', () => openWorkbench('models'));
+        root.querySelector('[data-mode-badge]').style.cursor = 'pointer';
+        root.querySelector('[data-auto]').addEventListener('change', e => { onAuto(e.target.checked); sync(); refresh(); });
+        root.querySelector('[data-studio]').addEventListener('click', () => openWorkbench('overview'));
+        return root;
+    }
+
+    function ensureBarVisible(forceBottom = false) {
+        if (!bar?.isConnected || bar.hidden) return;
+        const chat = document.getElementById('chat');
+        if (!chat) return;
+        const chatRect = chat.getBoundingClientRect();
+        const barRect = bar.getBoundingClientRect();
+        if (barRect.height <= 0) return;
+        const clippedBottom = barRect.bottom - (chatRect.bottom - 10);
+        const partiallyVisible = barRect.top < chatRect.bottom && clippedBottom > 1;
+        const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 180;
+        if (partiallyVisible || (forceBottom && nearBottom && clippedBottom > 1)) {
+            chat.scrollTop += Math.ceil(clippedBottom);
+        }
+    }
+
+    function renderBar() {
+        if (disposed) return;
+        const v = getView();
+        shown = v;
+        syncEntryIndicators();
+
+        const host = v.reply && document.querySelector(`#chat > .mes[mesid="${v.reply.index}"]`);
+        if (bar?.parentElement && bar.parentElement !== host) bar.remove();
+        if (!host) {
+            inlineNetworkLabel?.classList.remove('auto-rewrite-inline-network');
+            inlineNetworkLabel = null;
+            clearInterval(clock);
+            clock = null;
+            return;
+        }
+        if (!bar) bar = makeBar();
+        const mountedNew = bar.parentElement !== host;
+        if (mountedNew) host.append(bar);
+
+        const enteredBusy = v.busy && !wasBusy;
+        wasBusy = v.busy;
+        if (enteredBusy || mountedNew) {
+            requestAnimationFrame(() => ensureBarVisible(true));
+        }
+
+        const btn = bar.querySelector('[data-rewrite]');
+        btn.hidden = v.busy;
+        btn.disabled = v.busy || v.waiting || !v.canRewrite;
+        btn.querySelector('span').textContent = v.link ? '再写一版' : '重写正文';
+
+        const modeBadge = bar.querySelector('[data-mode-badge]');
+        const isDual = v.pipelineMode === 'dual';
+        modeBadge.textContent = isDual ? '双模型审校' : '一体化';
+        modeBadge.classList.toggle('is-dual', isDual);
+
+        const diffBtn = bar.querySelector('[data-diff]');
+        diffBtn.hidden = v.busy || !v.hasMultipleVersions;
+
+        const jumpBtn = bar.querySelector('[data-jump]');
+        jumpBtn.hidden = v.busy ? !v.canBrowse : !v.link;
+        jumpBtn.disabled = !v.busy && !v.idle;
+        jumpBtn.querySelector('span').textContent = v.busy ? '版本' : (v.link?.label ?? '查看原稿');
+
+        bar.querySelector('[data-auto]').checked = getSettings().auto;
+
+        const quick = v.quick ?? { text: '', mode: 'append', open: false };
+        const quickOpen = Boolean(quick.open) && !v.busy;
+        const hasQuickText = Boolean(quick.text.trim());
+        const quickToggle = bar.querySelector('[data-quick-toggle]');
+        quickToggle.hidden = v.busy;
+        quickToggle.classList.toggle('is-active', quickOpen || hasQuickText);
+        bar.querySelector('[data-quick-dot]').hidden = !hasQuickText;
+        const quickBox = bar.querySelector('[data-quick-box]');
+        quickBox.hidden = !quickOpen;
+        const quickInput = bar.querySelector('[data-quick-input]');
+        if (quickInput.value !== quick.text) quickInput.value = quick.text;
+        quickInput.disabled = v.busy;
+        const quickModeBtn = bar.querySelector('[data-quick-mode]');
+        const isReplace = quick.mode === 'replace';
+        quickModeBtn.textContent = isReplace ? '仅用' : '追加';
+        quickModeBtn.disabled = v.busy;
+        const quickRunBtn = bar.querySelector('[data-quick-run]');
+        quickRunBtn.disabled = v.busy || v.waiting || !v.canRewrite || (isReplace && !hasQuickText);
+
+        const caption = v.busy
+            ? (v.status || '正在重写…')
+            : v.waiting
+                ? '等待保存后自动重写…'
+                : v.blocker || (v.link?.original ? '原稿' : v.stopped ? '已停止，重写稿已保留' : v.link ? `第 ${v.reply.swipeId + 1}/${v.swipeCount} 版` : '');
+        const meta = bar.querySelector('[data-meta]');
+        meta.hidden = !caption;
+        bar.querySelector('[data-indicator]').hidden = (!v.busy && !v.waiting) || v.cancelled || v.stopping;
+        bar.querySelector('[data-caption]').textContent = caption;
+        const timeEl = bar.querySelector('[data-time]');
+        const elapsed = v.timing && v.busy ? formatDuration(Date.now() - v.timing.rewriteStartedAt) : '';
+        timeEl.hidden = !elapsed;
+        if (elapsed) timeEl.textContent = elapsed;
+
+        if (v.busy && !clock) clock = setInterval(refresh, 1000);
+        if (!v.busy && clock) { clearInterval(clock); clock = null; }
+        if (!v.idle && !v.busy && !poll) poll = setTimeout(() => { poll = null; refresh(); }, 250);
+    }
+
+    function refresh() {
+        if (disposed || frame) return;
+        frame = requestAnimationFrame(() => {
+            frame = null;
+            renderBar();
+            if (isOpen && activeTab === 'overview') renderOverview();
+        });
+    }
+
+    function sync() {
+        if (disposed) return;
+        const cfg = getSettings();
+        applyTheme(cfg.ui.theme);
+        syncOrbVisibility(Boolean(cfg.ui.showFloatingOrb));
+        syncTopBarButton(cfg.ui.showTopbarButton !== false);
+        syncEntryIndicators();
+        if (isOpen) {
+            if (activeTab === 'overview') renderOverview();
+            else if (activeTab === 'models') renderModelsTab();
+            else if (activeTab === 'library') renderLibraryTab();
+        }
+    }
+
+    function install() {
+        ensureShadowWorkbench();
+        const cfg = getSettings();
+        applyTheme(cfg.ui.theme);
+        syncTopBarButton(cfg.ui.showTopbarButton !== false);
+        syncOrbVisibility(Boolean(cfg.ui.showFloatingOrb));
+        injectWandMenuEntry();
+        injectMiniDrawerLauncher();
+
+        if (!escHandler) {
+            escHandler = e => {
+                if (e.key !== 'Escape') return;
+                if (q('rw_dialog_host')?.children.length) {
+                    q('rw_dialog_host')?.querySelector('.rw-dialog-close')?.click();
+                } else if (isOpen) {
+                    closeWorkbench();
+                }
+            };
+            window.addEventListener('keydown', escHandler);
+        }
+
+        const chat = document.getElementById('chat');
+        if (!observer && chat) {
+            observer = new MutationObserver(() => { onMutation?.(); refresh(); });
+            observer.observe(chat, { childList: true });
+        }
+        if (!chatResizeObserver && chat) {
+            chatResizeObserver = new ResizeObserver(() => ensureBarVisible(Boolean(shown?.busy)));
+            chatResizeObserver.observe(chat);
+        }
+
+        sync();
+        refresh();
+    }
+
+    function dispose() {
+        disposed = true;
+        diffState.aiAbort?.abort();
+        labState.abort?.abort();
+        if (topbarTimer) { clearInterval(topbarTimer); topbarTimer = null; }
+        if (menuTimer) { clearInterval(menuTimer); menuTimer = null; }
+        if (drawerTimer) { clearInterval(drawerTimer); drawerTimer = null; }
+        if (escHandler) { window.removeEventListener('keydown', escHandler); escHandler = null; }
+        observer?.disconnect(); observer = null;
+        chatResizeObserver?.disconnect(); chatResizeObserver = null;
+        if (frame) { cancelAnimationFrame(frame); frame = null; }
+        clearTimeout(poll); clearInterval(clock);
+        inlineNetworkLabel?.classList.remove('auto-rewrite-inline-network');
+        document.getElementById(TOPBAR_BTN_ID)?.remove();
+        document.getElementById(MENU_ITEM_ID)?.closest('.extension_container')?.remove();
+        document.getElementById(MINI_LAUNCHER_ID)?.remove();
+        document.getElementById(HOST_ID)?.remove();
+        bar?.remove();
+        shadowRoot = null;
+        isOpen = false;
+    }
+
+    return {
+        install,
+        sync,
+        refresh,
+        openWorkbench,
+        closeWorkbench,
+        confirmCritique,
+        openSettings: () => openWorkbench('overview'),
+        openLibrary: () => openWorkbench('library'),
+        dispose,
+    };
+}

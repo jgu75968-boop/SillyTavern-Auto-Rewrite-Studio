@@ -47,7 +47,7 @@
 2. 粘贴本仓库地址：
 
 ```text
-https://github.com/<你的用户名>/<你的仓库名>
+https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio
 ```
 
 3. 安装完成后刷新页面，点击顶部设置栏的羽毛笔图标或输入 `/rewrite` 即可打开独立工作台。
