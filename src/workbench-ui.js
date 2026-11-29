@@ -2364,9 +2364,12 @@ export function createWorkbenchUI({
             if (!menu) return false;
             if (document.getElementById(MENU_ITEM_ID)) return true;
             const item = document.createElement('div');
-            item.className = 'extension_container interactable';
+            item.id = MENU_ITEM_ID;
+            item.className = 'list-group-item flex-container flexGap5 interactable';
             item.tabIndex = 0;
-            item.innerHTML = `<a id="${MENU_ITEM_ID}" class="list-group-item" href="#" role="button" title="打开正文重写独立工作台"><i class="fa-solid fa-feather-pointed"></i><span>正文重写工作台</span></a>`;
+            item.setAttribute('role', 'button');
+            item.title = '打开墨韵审校 · 正文重写工作台';
+            item.innerHTML = `<i class="fa-solid fa-feather-pointed extensionsMenuExtensionButton" aria-hidden="true"></i><span>正文重写工作台</span>`;
             item.addEventListener('click', e => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -2800,7 +2803,7 @@ export function createWorkbenchUI({
         clearTimeout(poll); clearInterval(clock);
         inlineNetworkLabel?.classList.remove('auto-rewrite-inline-network');
         document.getElementById(TOPBAR_BTN_ID)?.remove();
-        document.getElementById(MENU_ITEM_ID)?.closest('.extension_container')?.remove();
+        document.getElementById(MENU_ITEM_ID)?.remove();
         document.getElementById(LEGACY_MINI_LAUNCHER_ID)?.remove();
         document.getElementById(HOST_ID)?.remove();
         bar?.remove();

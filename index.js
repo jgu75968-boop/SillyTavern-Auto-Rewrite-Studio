@@ -22,7 +22,8 @@ import {
 } from './src/builtin-prompts.js';
 
 const KEY = 'rewrite_writer';
-const RUNTIME = Symbol.for('st.auto-rewrite.standalone');
+const STUDIO_RUNTIME = Symbol.for('st.auto-rewrite-studio.runtime');
+const LEGACY_RUNTIME = Symbol.for('st.auto-rewrite.standalone');
 const LEGACY_FEEDBACK_SIGNATURE = '先谈谈你的分析，1500字左右，使用<pre>...<pre> 标签包裹';
 
 let installed = false;
@@ -816,14 +817,43 @@ function registerSlashCommands(ctx) {
     }
 }
 
+function suppressLegacyAutoRewrite(notify = false) {
+    const legacy = globalThis[LEGACY_RUNTIME];
+    if (legacy && typeof legacy.disable === 'function') {
+        try {
+            legacy.disable();
+            delete globalThis[LEGACY_RUNTIME];
+            if (notify) {
+                globalThis.toastr?.warning(
+                    '检测到同时安装了旧版「正文重写」，已自动接管停用旧版；建议在「管理扩展」中卸载或禁用旧版以免冲突。',
+                    '墨韵审校',
+                );
+            }
+            return true;
+        } catch (err) {
+            console.warn('[Auto Rewrite Studio] Failed suppressing legacy extension:', err);
+        }
+    }
+    return false;
+}
+
 export function enable() {
     if (installed) return;
-    globalThis[RUNTIME]?.disable?.();
+    globalThis[STUDIO_RUNTIME]?.disable?.();
+    const tookOverLegacy = suppressLegacyAutoRewrite(false);
     installed = true;
     scheduler = createBackgroundScheduler(drainQueue);
-    globalThis[RUNTIME] = { disable };
+    globalThis[STUDIO_RUNTIME] = { disable };
     const ctx = getContext();
     const { eventTypes: events } = ctx;
+    if (tookOverLegacy) {
+        setTimeout(() => {
+            globalThis.toastr?.warning(
+                '检测到同时安装了旧版「正文重写」，已自动停用旧版由审校工作台接管；建议在「管理扩展」中卸载旧版。',
+                '墨韵审校',
+            );
+        }, 1800);
+    }
 
     ui = createWorkbenchUI({
         getSettings: settings,
@@ -873,7 +903,11 @@ export function enable() {
     ui.install();
     registerSlashCommands(ctx);
 
-    subscribe(events.APP_READY, () => { ui?.install(); void recoverInterrupted(); });
+    subscribe(events.APP_READY, () => {
+        suppressLegacyAutoRewrite(true);
+        ui?.install();
+        void recoverInterrupted();
+    });
     subscribe(events.SETTINGS_LOADED, () => { ui?.sync(); ui?.refresh(); });
     for (const type of [
         events.CONNECTION_PROFILE_CREATED, events.CONNECTION_PROFILE_UPDATED,
