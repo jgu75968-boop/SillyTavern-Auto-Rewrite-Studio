@@ -599,6 +599,21 @@ function renderWorkbenchMarkup() {
 
           <!-- TAB 5: 修改意见仓库 -->
           <section class="rw-page" data-page="library">
+            <div class="rw-card" style="padding:12px 16px; gap:8px;">
+              <div class="rw-row-between">
+                <div class="rw-segmented" id="rw_lib_scope_seg">
+                  <button type="button" class="rw-seg-btn is-active" data-lib-scope="unified">一体化重写库</button>
+                  <button type="button" class="rw-seg-btn" data-lib-scope="dual">双模型审稿库</button>
+                  <button type="button" class="rw-seg-btn" data-lib-scope="all">全部条目</button>
+                </div>
+                <div class="rw-row">
+                  <span class="rw-pill rw-pill-info" id="rw_lib_active_mode_pill">当前流水线：一体化</span>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_lib_restore_btn" title="补全缺失的内置提示词套组，不会覆盖你已修改或新建的条目">补全内置套组</button>
+                </div>
+              </div>
+              <div class="rw-card-desc" id="rw_lib_scope_hint">一体化重写库直接发给执笔重写模型；双模型审稿库专供阶段 1 独立审稿模型挑刺，两套库彼此隔离互不打架，也可将单条设为「两模式通用」。</div>
+            </div>
+
             <div class="rw-lib-layout">
               <div class="rw-lib-list-panel">
                 <div class="rw-lib-list-head">
@@ -635,6 +650,15 @@ function renderWorkbenchMarkup() {
                       <label for="rw_lib_order">组合序号（越小越靠前）</label>
                       <input type="number" id="rw_lib_order" class="rw-input" min="-9999" max="9999" />
                     </div>
+                  </div>
+
+                  <div class="rw-field">
+                    <label for="rw_lib_scope">适用重写模式</label>
+                    <select id="rw_lib_scope" class="rw-select">
+                      <option value="unified">一体化模式专用（单模型重写，可含 &lt;pre&gt; 分析与出正文指令）</option>
+                      <option value="dual">双模型审稿专用（发给独立审稿模型，只做诊断批注不代写正文）</option>
+                      <option value="both">两模式通用（例如角色专属人设补充、世界观避雷）</option>
+                    </select>
                   </div>
 
                   <div class="rw-grid-2">
@@ -745,6 +769,7 @@ export function createWorkbenchUI({
     onAuto,
     onQuickChange,
     onLibraryChange,
+    onRestoreBuiltins,
     onMutation,
     getDefaults,
 }) {
@@ -796,6 +821,7 @@ export function createWorkbenchUI({
 
     // Library editor state
     let selectedLibId = '';
+    let libScopeFilter = null; // null => auto-follow current pipelineMode
 
     const q = id => shadowRoot?.getElementById(id) ?? null;
 
@@ -961,12 +987,13 @@ export function createWorkbenchUI({
             compatBox.innerHTML = tags.join('');
         }
 
-        const composed = composedFeedback(cfg);
+        const composed = composedFeedback(cfg, undefined, cfg.pipelineMode);
         const ctxDesc = q('rw_ov_context_desc');
         if (ctxDesc) {
             const p = composed.context.preset?.name || '未检测到预设';
             const c = composed.context.character?.name || '未进入单人角色聊';
-            ctxDesc.textContent = `当前写作预设：${p} ｜ 当前角色：${c} ｜ 共命中 ${composed.entries.length} 条意见`;
+            const libLabel = isDual ? '双模型审稿库' : '一体化重写库';
+            ctxDesc.textContent = `当前读取：${libLabel} ｜ 写作预设：${p} ｜ 角色：${c} ｜ 共命中 ${composed.entries.length} 条意见`;
         }
         const pills = q('rw_ov_active_pills');
         if (pills) {
@@ -1240,12 +1267,13 @@ export function createWorkbenchUI({
         const cfg = getSettings();
         const items = [];
         for (const entry of sortedEntries(cfg)) {
+            const scopeTag = entry.scope === 'dual' ? '双模型审稿' : (entry.scope === 'both' ? '通用' : '一体化');
             items.push({
                 key: `entry:${entry.id}`,
                 kind: 'feedback_entry',
                 id: entry.id,
                 name: entry.name || '未命名条目',
-                label: `[修改意见条目] #${entry.order} ${entry.name}${entry.enabled ? '' : '（已停用）'}`,
+                label: `[${scopeTag}] #${entry.order} ${entry.name}${entry.enabled ? '' : '（已停用）'}`,
                 content: entry.content || '',
             });
         }
@@ -1455,9 +1483,33 @@ export function createWorkbenchUI({
     // ========== TAB 5: FEEDBACK LIBRARY ==========
     function renderLibraryTab() {
         const cfg = getSettings();
-        const ordered = sortedEntries(cfg);
+        const activePipeline = cfg.pipelineMode === 'dual' ? 'dual' : 'unified';
+        const scopeView = libScopeFilter || activePipeline;
+
+        const unifiedCount = sortedEntries(cfg, 'unified').length;
+        const dualCount = sortedEntries(cfg, 'dual').length;
+        const allCount = (cfg.feedbackEntries ?? []).length;
+
+        const seg = q('rw_lib_scope_seg');
+        if (seg) {
+            seg.querySelectorAll('[data-lib-scope]').forEach(btn => {
+                const sc = btn.dataset.libScope;
+                btn.classList.toggle('is-active', sc === scopeView);
+                if (sc === 'unified') btn.textContent = `一体化重写库 (${unifiedCount})`;
+                else if (sc === 'dual') btn.textContent = `双模型审稿库 (${dualCount})`;
+                else btn.textContent = `全部 (${allCount})`;
+            });
+        }
+        const modePill = q('rw_lib_active_mode_pill');
+        if (modePill) {
+            modePill.textContent = `当前流水线：${activePipeline === 'dual' ? '双模型分离' : '一体化'}`;
+            modePill.className = `rw-pill ${activePipeline === 'dual' ? 'rw-pill-accent' : 'rw-pill-info'}`;
+        }
+
+        const ordered = sortedEntries(cfg, scopeView === 'all' ? null : scopeView);
         const query = (q('rw_lib_search')?.value || '').trim().toLowerCase();
         const ctx = bindingContext();
+        const evalMode = scopeView === 'all' ? activePipeline : scopeView;
         const filtered = query
             ? ordered.filter(e => `${e.name} ${e.content}`.toLowerCase().includes(query))
             : ordered;
@@ -1469,11 +1521,12 @@ export function createWorkbenchUI({
         const listEl = q('rw_lib_list');
         if (listEl) {
             if (!filtered.length) {
-                listEl.innerHTML = '<div class="rw-empty">没有匹配的意见条目</div>';
+                listEl.innerHTML = '<div class="rw-empty">当前仓库下暂无匹配的意见条目，可点击「+ 新建」或「补全内置套组」。</div>';
             } else {
                 listEl.innerHTML = filtered.map(e => {
-                    const m = matchEntry(e, ctx);
+                    const m = matchEntry(e, ctx, evalMode);
                     const pillCls = m.active ? 'rw-pill-ok' : (e.enabled ? '' : 'rw-pill-danger');
+                    const scopeBadge = e.scope === 'both' ? '通用' : (e.scope === 'dual' ? '双模型' : '一体化');
                     return `
                       <div class="rw-lib-item ${e.id === selectedLibId ? 'is-selected' : ''}" data-lib-id="${escapeHtml(e.id)}">
                         <div class="rw-lib-item-top">
@@ -1481,6 +1534,8 @@ export function createWorkbenchUI({
                           <span class="rw-pill ${pillCls}">${escapeHtml(m.reason)}</span>
                         </div>
                         <div class="rw-lib-item-meta">
+                          <span>${scopeBadge}</span>
+                          <span>·</span>
                           <span>序号 #${e.order}</span>
                           <span>·</span>
                           <span>${(e.content || '').length} 字</span>
@@ -1508,16 +1563,17 @@ export function createWorkbenchUI({
         if (emptyHint) emptyHint.style.display = 'none';
         if (body) body.style.display = 'flex';
 
-        const m = matchEntry(entry, ctx);
+        const m = matchEntry(entry, ctx, activePipeline);
         const pill = q('rw_lib_match_pill');
         if (pill) {
-            pill.textContent = m.active ? `当前生效 · ${m.reason}` : `当前未生效 · ${m.reason}`;
+            pill.textContent = m.active ? `当前模式生效 · ${m.reason}` : `当前模式未生效 · ${m.reason}`;
             pill.className = `rw-pill ${m.active ? 'rw-pill-ok' : ''}`;
         }
 
         const setV = (id, val) => { const el = q(id); if (el && el.value !== String(val ?? '')) el.value = String(val ?? ''); };
         setV('rw_lib_name', entry.name);
         setV('rw_lib_order', entry.order);
+        setV('rw_lib_scope', entry.scope || 'unified');
         const en = q('rw_lib_enabled'); if (en) en.checked = entry.enabled !== false;
         const alw = q('rw_lib_always'); if (alw) alw.checked = entry.always === true;
         const bWrap = q('rw_lib_bindings_wrap'); if (bWrap) bWrap.style.display = entry.always ? 'none' : 'flex';
@@ -1999,17 +2055,41 @@ export function createWorkbenchUI({
         });
 
         // Feedback Library controls
+        q('rw_lib_scope_seg')?.querySelectorAll('[data-lib-scope]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                libScopeFilter = btn.dataset.libScope;
+                selectedLibId = '';
+                renderLibraryTab();
+            });
+        });
+        on('rw_lib_restore_btn', 'click', () => {
+            const changed = onRestoreBuiltins?.();
+            renderLibraryTab();
+            if (changed) globalThis.toastr?.success('已补全缺失的内置提示词套组（你原有的自定义与修改均完好保留）。');
+            else globalThis.toastr?.info('所有内置提示词套组均已存在。');
+        });
         on('rw_lib_search', 'input', () => renderLibraryTab());
         on('rw_lib_add_btn', 'click', () => {
             const cfg = getSettings();
-            const created = normalizeEntry({ name: '新修改意见', content: '', order: cfg.feedbackEntries.length + 1, always: true, enabled: true });
+            const targetScope = libScopeFilter === 'dual'
+                ? 'dual'
+                : (libScopeFilter === 'unified' ? 'unified' : (cfg.pipelineMode === 'dual' ? 'dual' : 'unified'));
+            const sameScopeCount = sortedEntries(cfg, targetScope).length;
+            const created = normalizeEntry({
+                name: targetScope === 'dual' ? '新双模型审稿意见' : '新修改意见',
+                content: '',
+                scope: targetScope,
+                order: sameScopeCount + 1,
+                always: true,
+                enabled: true,
+            });
             cfg.feedbackEntries.push(created);
             selectedLibId = created.id;
             onLibraryChange?.();
             renderLibraryTab();
         });
         on('rw_lib_export_btn', 'click', () => {
-            const blob = new Blob([JSON.stringify({ version: 1, entries: getSettings().feedbackEntries }, null, 2)], { type: 'application/json' });
+            const blob = new Blob([JSON.stringify({ version: 2, entries: getSettings().feedbackEntries }, null, 2)], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
@@ -2027,8 +2107,9 @@ export function createWorkbenchUI({
                 const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.entries) ? parsed.entries : []);
                 if (!list.length) throw new Error('JSON 中未找到有效的 entries 数组');
                 const cfg = getSettings();
+                const fallbackScope = libScopeFilter === 'dual' ? 'dual' : 'unified';
                 for (const raw of list) {
-                    const normalized = normalizeEntry({ ...raw, id: entryId() });
+                    const normalized = normalizeEntry({ scope: fallbackScope, ...raw, id: entryId() });
                     cfg.feedbackEntries.push(normalized);
                 }
                 onLibraryChange?.();
@@ -2040,8 +2121,18 @@ export function createWorkbenchUI({
         });
 
         const getSelectedEntry = () => getSettings().feedbackEntries.find(e => e.id === selectedLibId);
-        on('rw_lib_up_btn', 'click', () => { moveEntry(getSettings(), selectedLibId, -1); onLibraryChange?.(); renderLibraryTab(); });
-        on('rw_lib_down_btn', 'click', () => { moveEntry(getSettings(), selectedLibId, 1); onLibraryChange?.(); renderLibraryTab(); });
+        on('rw_lib_up_btn', 'click', () => {
+            const scopeArg = libScopeFilter && libScopeFilter !== 'all' ? libScopeFilter : (getSettings().pipelineMode || 'unified');
+            moveEntry(getSettings(), selectedLibId, -1, libScopeFilter === 'all' ? null : scopeArg);
+            onLibraryChange?.();
+            renderLibraryTab();
+        });
+        on('rw_lib_down_btn', 'click', () => {
+            const scopeArg = libScopeFilter && libScopeFilter !== 'all' ? libScopeFilter : (getSettings().pipelineMode || 'unified');
+            moveEntry(getSettings(), selectedLibId, 1, libScopeFilter === 'all' ? null : scopeArg);
+            onLibraryChange?.();
+            renderLibraryTab();
+        });
         on('rw_lib_dup_btn', 'click', () => {
             const cur = getSelectedEntry();
             if (!cur) return;
@@ -2056,12 +2147,20 @@ export function createWorkbenchUI({
             const idx = cfg.feedbackEntries.findIndex(e => e.id === selectedLibId);
             if (idx < 0) return;
             cfg.feedbackEntries.splice(idx, 1);
-            selectedLibId = cfg.feedbackEntries[0]?.id || '';
+            selectedLibId = '';
             onLibraryChange?.();
             renderLibraryTab();
         });
         on('rw_lib_name', 'input', e => { const cur = getSelectedEntry(); if (cur) { cur.name = e.target.value; onLibraryChange?.(); renderLibraryTab(); } });
         on('rw_lib_order', 'input', e => { const cur = getSelectedEntry(); if (cur) { cur.order = Math.trunc(Number(e.target.value) || 0); onLibraryChange?.(); renderLibraryTab(); } });
+        on('rw_lib_scope', 'change', e => {
+            const cur = getSelectedEntry();
+            if (cur) {
+                cur.scope = ['unified', 'dual', 'both'].includes(e.target.value) ? e.target.value : 'unified';
+                onLibraryChange?.();
+                renderLibraryTab();
+            }
+        });
         on('rw_lib_enabled', 'change', e => { const cur = getSelectedEntry(); if (cur) { cur.enabled = e.target.checked; onLibraryChange?.(); renderLibraryTab(); } });
         on('rw_lib_always', 'change', e => { const cur = getSelectedEntry(); if (cur) { cur.always = e.target.checked; onLibraryChange?.(); renderLibraryTab(); } });
         on('rw_lib_match_mode', 'change', e => { const cur = getSelectedEntry(); if (cur) { cur.match = e.target.value === 'all' ? 'all' : 'any'; onLibraryChange?.(); renderLibraryTab(); } });

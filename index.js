@@ -13,50 +13,16 @@ import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, rest
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
 import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, runCriticStage } from './src/critic-engine.js';
 import { describeAuxConfig } from './src/aux-api.js';
+import {
+    DEFAULT_FEEDBACK,
+    DEFAULT_FEEDBACK_NAME,
+    EXTENDED_FEEDBACK,
+    EXTENDED_FEEDBACK_NAME,
+    ensureBuiltinFeedbackPresets,
+} from './src/builtin-prompts.js';
 
 const KEY = 'rewrite_writer';
 const RUNTIME = Symbol.for('st.auto-rewrite.standalone');
-const DEFAULT_FEEDBACK_NAME = '默认修改意见';
-const DEFAULT_FEEDBACK = `上一轮正文我不太满意，请重新认真写一遍。
-我不是让你简单润色、扩写或者替换措辞，而是希望你真正发现上一稿中不自然、不合理、无趣、做作、刻板或者缺乏人物魅力的地方。
-先谈谈你的分析，1500字左右，使用<pre>...</pre> 标签包裹
-然后直接输出完整的新正文`;
-const EXTENDED_FEEDBACK_NAME = '超长加强版修改意见';
-const EXTENDED_FEEDBACK = `上一轮正文我不太满意，请重新认真写一遍。
-我不是让你简单润色、扩写或者替换措辞，而是希望你真正发现上一稿中不自然、不合理、无趣、做作、刻板或者缺乏人物魅力的地方，并有针对性地改好。原本写得好的情节、台词和细节可以直接保留。
-以下是你经常出现的写作问题。请理解具体示例背后的问题，并举一反三，而不是照搬示例。这些是帮助你发现问题的修改意见，不是每篇正文都必须逐项完成的写作任务。
-**一、不要为了满足写作要求而强行创造内容**
-自然、有趣、生活化、人物鲜活、心理丰富、互动充分，是评价正文质量的标准，不是需要逐项展示的内容。
-应该先考虑人物此刻正在经历什么、感受到什么、想做什么，再决定写什么。不要先决定需要几句台词、一段心理活动或者几个生活细节，再寻找内容填进去。
-不要为了达到字数、台词比例或者互动数量而编造话题、重复动作和情绪。人物没有话想说就不必说话，没有值得展开的想法就不必强行思考。但该丰富的时候仍然可以丰富，不要因此刻意压缩所有内容。
-**二、人物不是性格标签，也不需要时刻表演自己的性格和身份**
-人物的表现取决于其性格、经历、喜好、认知、当下的情绪、身体状态以及正在面对的人和事。平时喜欢开玩笑的人也可能突然沉默，平时温柔的人也可能大发脾气。不要根据MBTI、年龄、职业、性别、出身等标签直接推断人物必然怎样思考和行动。
-不要让人物刻意表演自己的身份，也不要为了避免脸谱化而强行制造性格反差。
-**三、不要媚{{user}}，不要刻意制造{{user}}的特殊性**
-不要因为{{user}}是用户所扮演的人物，就默认他更优秀、更有魅力、更值得理解，或者更容易获得别人的好感。不要习惯性地把沉默解释为沉稳、冷漠解释为神秘、粗鲁解释为率真。
-尤其不要通过虚构其他人物过去的情感缺失来凸显{{user}}，警惕“从来没有人这样对待过她”“他和其他男人不一样”等套路，也不要通过突兀的愣神、手指收紧、心头一暖强行暗示特殊意义。
-但反对媚{{user}}不等于刻意打压{{user}}。有充分依据的好感、欣赏、感动、偏爱和成功都可以正常表现。
-**四、不要让剧情和人物像事先排练过一样**
-不要先确定剧情结果，再倒过来安排人物的性格、思想、经历和行为，使其配合这个结果。配角有自己的生活、利益、感情、兴趣和安排。
-不要通过更换表面细节假装解决剧情问题。如果用户已经明确指定场景条件，直接接受这一条件即可。
-**五、台词应该是人物自己想说的话，而不是作者需要写的话**
-不要把人物对话写成辩论、相声或者情景喜剧。人物说话可能只是表达不满、提出要求、发泄情绪或者告诉别人一件事情，并不一定想讨论或辩解。
-避免习惯性使用反问、威胁、讽刺、夸张比喻和刻意的俏皮话。普通、简单、重复、不完整的话都可以是自然的台词。
-**六、心理描写应该写出人物的思想，而不只是概括情绪**
-不要只反复表现紧张、恐惧、焦虑等空泛情绪，而要写出人物具体在担心、盘算、回忆或在意什么。也不要让人物像心理学家一样准确分析自己的动机。
-**七、重视亲密/NSFW剧情中的心理刻画与人物连续性**
-不要因为进入亲密剧情就切换成通用模板让人物失真。保留人物原有性格与双方过往关系，写出具体的心理认知与感官体验，在满足人物连续性的前提下保持自然直白。
-**八、重点纠正奇怪、机械、过度精确的细节描写**
-删除不必要的监控式精确测量、奇怪的身体部位限定词、不合理的微表情观察、刻意加工的感官堆砌、机械拆解表情和流水账式动作记录。保留真正有情感价值与生活质感的细节。
-**九、不要反复解释和展示读者已经知道的东西**
-心理描写和旁白不是用来翻译台词、动作和表情的。正文不必总是以情感总结、意味深长的台词或者未来暗示收尾。
-**十、检查逻辑、叙事节奏和前后文衔接**
-检查人物位置、物品去向、已知信息与视角连贯性，打破每段固定“动作+台词+心理解释”的机械结构。
-**十一、重写原则**
-不要矫枉过正。发现问题后优先判断是否有必要存在，无意义内容可直接删去。只有此前正式确立的剧情事实与设定必须遵守，上一稿临时编造的内容不自动成为既定事实。
-先谈谈你的理解，800字左右，使用<pre>...</pre> 标签包裹
-然后直接输出完整的新正文`;
-
 const LEGACY_FEEDBACK_SIGNATURE = '先谈谈你的分析，1500字左右，使用<pre>...<pre> 标签包裹';
 
 let installed = false;
@@ -119,21 +85,13 @@ export function normalizeSettings(raw) {
         changed = true;
     }
 
-    if (target.bundledFeedbackVersion !== 3) {
-        const entries = target.feedbackEntries;
-        for (const entry of entries) {
-            if (typeof entry?.content === 'string' && entry.content.includes(LEGACY_FEEDBACK_SIGNATURE)) {
-                entry.content = entry.content.replace(LEGACY_FEEDBACK_SIGNATURE, '先谈谈你的分析，1500字左右，使用<pre>...</pre> 标签包裹');
-                changed = true;
-            }
+    for (const entry of target.feedbackEntries ?? []) {
+        if (typeof entry?.content === 'string' && entry.content.includes(LEGACY_FEEDBACK_SIGNATURE)) {
+            entry.content = entry.content.replace(LEGACY_FEEDBACK_SIGNATURE, '先谈谈你的分析，1500字左右，使用<pre>...</pre> 标签包裹');
+            changed = true;
         }
-        for (const [name, content] of [[DEFAULT_FEEDBACK_NAME, DEFAULT_FEEDBACK], [EXTENDED_FEEDBACK_NAME, EXTENDED_FEEDBACK]]) {
-            if (!entries.some(entry => entry?.name === name || entry?.content === content)) {
-                entries.push(normalizeEntry({ name, content, enabled: false, always: true, order: 2 }));
-                changed = true;
-            }
-        }
-        target.bundledFeedbackVersion = 3;
+    }
+    if (ensureBuiltinFeedbackPresets(target)) {
         changed = true;
     }
 
@@ -895,6 +853,13 @@ export function enable() {
         },
         onQuickChange: updateQuickDraft,
         onLibraryChange: () => { saveSettings(); ui?.sync(); ui?.refresh(); },
+        onRestoreBuiltins: () => {
+            const changed = ensureBuiltinFeedbackPresets(settings(), { forceRestore: true });
+            if (changed) saveSettings();
+            ui?.sync();
+            ui?.refresh();
+            return changed;
+        },
         getDefaults: () => ({
             DEFAULT_FEEDBACK_NAME,
             DEFAULT_FEEDBACK,

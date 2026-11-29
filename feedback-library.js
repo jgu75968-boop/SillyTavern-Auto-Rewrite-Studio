@@ -5,12 +5,24 @@ export const presetKey = preset => JSON.stringify([preset.api, preset.name]);
 export const entryId = () => globalThis.crypto?.randomUUID?.()
     ?? `feedback-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
+export function normalizeScope(scope) {
+    if (scope === 'dual' || scope === 'both') return scope;
+    return 'unified';
+}
+
+export function scopeMatchesMode(scope, mode) {
+    if (!mode || mode === 'all') return true;
+    const s = normalizeScope(scope);
+    return s === 'both' || s === mode;
+}
+
 export function normalizeEntry(input = {}) {
     const distinct = (items, key) => [...new Map(items.map(item => [key(item), item])).values()];
-    return {
+    const entry = {
         id: typeof input.id === 'string' && input.id ? input.id : entryId(),
         name: typeof input.name === 'string' ? input.name : '新修改意见',
         content: typeof input.content === 'string' ? input.content : '',
+        scope: normalizeScope(input.scope),
         enabled: input.enabled !== false,
         order: Number.isFinite(Number(input.order)) ? Math.max(-9999, Math.min(9999, Math.trunc(Number(input.order)))) : 3,
         always: input.always === true,
@@ -22,13 +34,17 @@ export function normalizeEntry(input = {}) {
             .filter(item => item && typeof item.avatar === 'string' && item.avatar)
             .map(item => ({ avatar: item.avatar, name: typeof item.name === 'string' ? item.name : item.avatar })), item => item.avatar),
     };
+    if (typeof input.builtinKey === 'string' && input.builtinKey) {
+        entry.builtinKey = input.builtinKey;
+    }
+    return entry;
 }
 
 export function ensureFeedbackLibrary(settings, initialName = '常驻修改意见') {
     if (settings.feedbackLibraryVersion === 1 && Array.isArray(settings.feedbackEntries)) return false;
     const existing = Array.isArray(settings.feedbackEntries) ? settings.feedbackEntries : null;
     settings.feedbackEntries = existing ? existing.filter(item => item && typeof item === 'object').map(normalizeEntry)
-        : [normalizeEntry({ name: initialName, content: settings.feedback ?? '', order: 2, always: true })];
+        : [normalizeEntry({ name: initialName, content: settings.feedback ?? '', scope: 'unified', order: 1, always: true })];
     const ids = new Set();
     for (const entry of settings.feedbackEntries) {
         if (ids.has(entry.id)) entry.id = entryId();
@@ -39,39 +55,49 @@ export function ensureFeedbackLibrary(settings, initialName = '常驻修改意�
 }
 
 export function bindingContext() {
-    const ctx = getContext();
+    const ctx = getContext?.();
+    if (!ctx) return { preset: null, character: null };
     const api = ctx.mainApi === 'koboldhorde' ? 'kobold' : ctx.mainApi;
     let name = '';
     try { name = ctx.getPresetManager?.(api)?.getSelectedPresetName?.() ?? ''; }
     catch { /* Preset controls can be unavailable during startup. */ }
     const character = !ctx.groupId && ctx.characterId != null ? ctx.characters?.[ctx.characterId] : null;
-    return { preset: name ? { api, name } : null,
-        character: character?.avatar ? { avatar: character.avatar, name: character.name || character.avatar } : null };
+    return {
+        preset: name ? { api, name } : null,
+        character: character?.avatar ? { avatar: character.avatar, name: character.name || character.avatar } : null,
+    };
 }
 
 export function bindingCatalog() {
-    const ctx = getContext();
+    const ctx = getContext?.();
+    if (!ctx) return { presets: [], characters: [] };
     const presets = [];
     const api = ctx.mainApi === 'koboldhorde' ? 'kobold' : ctx.mainApi;
     try {
-        // Only offer the presets the user sees for their current writing API.
-        // Inactive backends can contain bundled defaults unrelated to this setup.
         const names = ctx.getPresetManager?.(api)?.getAllPresets?.() ?? [];
         for (const name of names) if (name) presets.push({ api, name, label: APIS[api] ?? '当前 API' });
     } catch { /* The selected API may not expose a preset manager. */ }
     const characters = (ctx.characters ?? []).filter(character => character?.avatar)
         .map(character => ({ avatar: character.avatar, name: character.name || character.avatar }));
-    return { presets: [...new Map(presets.map(preset => [presetKey(preset), preset])).values()]
-        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
-        characters: characters.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')) };
+    return {
+        presets: [...new Map(presets.map(preset => [presetKey(preset), preset])).values()]
+            .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+        characters: characters.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+    };
 }
 
-export function sortedEntries(settings) {
-    return (settings.feedbackEntries ?? []).map((entry, index) => ({ entry, index }))
-        .sort((a, b) => a.entry.order - b.entry.order || a.index - b.index).map(item => item.entry);
+export function sortedEntries(settings, mode = null) {
+    return (settings.feedbackEntries ?? [])
+        .filter(entry => !mode || scopeMatchesMode(entry.scope, mode))
+        .map((entry, index) => ({ entry, index }))
+        .sort((a, b) => a.entry.order - b.entry.order || a.index - b.index)
+        .map(item => item.entry);
 }
 
-export function matchEntry(entry, context) {
+export function matchEntry(entry, context, mode = null) {
+    if (mode && !scopeMatchesMode(entry.scope, mode)) {
+        return { active: false, reason: entry.scope === 'dual' ? '仅双模型' : '仅一体化' };
+    }
     if (!entry.enabled) return { active: false, reason: '已停用' };
     if (!entry.content.trim()) return { active: false, reason: '内容为空' };
     if (entry.always) return { active: true, reason: '常驻' };
@@ -81,21 +107,27 @@ export function matchEntry(entry, context) {
     const active = bound && (entry.match === 'all'
         ? (!entry.presets.length || preset) && (!entry.characters.length || character)
         : preset || character);
-    return { active, reason: active ? preset && character ? '预设 + 角色' : preset ? '预设匹配' : '角色匹配'
-        : bound ? '未匹配' : '未绑定' };
+    return {
+        active,
+        reason: active ? (preset && character ? '预设 + 角色' : preset ? '预设匹配' : '角色匹配')
+            : (bound ? '未匹配' : '未绑定'),
+    };
 }
 
-export function composedFeedback(settings, context = bindingContext()) {
-    const entries = sortedEntries(settings).filter(entry => matchEntry(entry, context).active);
-    return { context, entries, text: entries.map(entry => entry.content.trim()).join('\n\n') };
+export function composedFeedback(settings, context = bindingContext(), mode = settings?.pipelineMode || 'unified') {
+    const entries = sortedEntries(settings, mode).filter(entry => matchEntry(entry, context, mode).active);
+    return { mode, context, entries, text: entries.map(entry => entry.content.trim()).join('\n\n') };
 }
 
-export function moveEntry(settings, id, step) {
-    const ordered = sortedEntries(settings);
-    const from = ordered.findIndex(entry => entry.id === id), to = from + step;
+export function moveEntry(settings, id, step, mode = null) {
+    const ordered = sortedEntries(settings, mode);
+    const from = ordered.findIndex(entry => entry.id === id);
+    const to = from + step;
     if (from < 0 || to < 0 || to >= ordered.length) return;
-    const entry = ordered[from], neighbor = ordered[to];
-    const source = settings.feedbackEntries.indexOf(entry), target = settings.feedbackEntries.indexOf(neighbor);
+    const entry = ordered[from];
+    const neighbor = ordered[to];
+    const source = settings.feedbackEntries.indexOf(entry);
+    const target = settings.feedbackEntries.indexOf(neighbor);
     [entry.order, neighbor.order] = [neighbor.order, entry.order];
     [settings.feedbackEntries[source], settings.feedbackEntries[target]] = [neighbor, entry];
 }
@@ -120,8 +152,8 @@ export function reorderEntry(settings, dragId, targetId, position = 'before') {
 
 export function rebindCharacter(settings, oldAvatar, newAvatar) {
     if (!oldAvatar || !newAvatar || oldAvatar === newAvatar) return false;
-    const ctx = getContext();
-    const name = ctx.characters?.find(character => character?.avatar === newAvatar)?.name
+    const ctx = getContext?.();
+    const name = ctx?.characters?.find(character => character?.avatar === newAvatar)?.name
         ?? newAvatar.replace(/\.[^.]+$/, '');
     let changed = false;
     for (const entry of settings.feedbackEntries ?? []) {

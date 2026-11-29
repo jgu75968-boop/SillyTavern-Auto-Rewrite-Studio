@@ -23,6 +23,12 @@ const {
     buildRewriteInstructionFromCritique,
 } = await import('../src/critic-engine.js');
 const { compareSemver } = await import('../src/updater.js');
+const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
+const {
+    BUILTIN_FEEDBACK_PRESETS,
+    DEFAULT_FEEDBACK,
+    ensureBuiltinFeedbackPresets,
+} = await import('../src/builtin-prompts.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -151,6 +157,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/critic-engine.js',
         'src/diff-engine.js',
         'src/ai-analyzer.js',
+        'src/builtin-prompts.js',
         'src/ui-helpers.js',
         'src/updater.js',
         'src/workbench-ui.js',
@@ -266,5 +273,41 @@ await (async () => {
         delete globalThis.STBaiBaiBook;
     }
 })();
+
+console.log('\n6) Mode-Separated Feedback Library & Builtin Presets Tests');
+test('legacy settings migrate cleanly to unified scope and seed isolated dual-model presets', () => {
+    const mockSettings = {
+        pipelineMode: 'unified',
+        feedback: DEFAULT_FEEDBACK,
+        feedbackLibraryVersion: 1,
+        feedbackEntries: [
+            { id: 'u1', name: '用户自定义一体化', content: '保留我的原提示词', enabled: true, order: 1, always: true, presets: [], characters: [] },
+        ],
+    };
+    ensureFeedbackLibrary(mockSettings);
+    const changed = ensureBuiltinFeedbackPresets(mockSettings);
+    assert.equal(changed, true);
+    assert.equal(mockSettings.feedbackEntries[0].scope, 'unified');
+    assert.ok(BUILTIN_FEEDBACK_PRESETS.length >= 8);
+
+    // Unified mode must NOT pull in dual-only presets
+    const unifiedRes = composedFeedback(mockSettings, { preset: null, character: null }, 'unified');
+    assert.equal(unifiedRes.entries.length, 1);
+    assert.equal(unifiedRes.entries[0].id, 'u1');
+
+    // Dual mode must automatically enable dual default and NOT pull in unified-only presets
+    const dualRes = composedFeedback(mockSettings, { preset: null, character: null }, 'dual');
+    assert.equal(dualRes.entries.length, 1);
+    assert.equal(dualRes.entries[0].scope, 'dual');
+    assert.ok(dualRes.text.includes('只做审稿与方案，不要代写新正文'));
+
+    // 'both' scope applies to both modes
+    mockSettings.feedbackEntries.push({
+        id: 'b1', name: '两模式通用避雷', content: '不要写错主角名字', scope: 'both',
+        enabled: true, order: 99, always: true, match: 'any', presets: [], characters: [],
+    });
+    assert.ok(composedFeedback(mockSettings, { preset: null, character: null }, 'unified').text.includes('不要写错主角名字'));
+    assert.ok(composedFeedback(mockSettings, { preset: null, character: null }, 'dual').text.includes('不要写错主角名字'));
+});
 
 console.log(`\nAll ${passed} tests passed!`);
