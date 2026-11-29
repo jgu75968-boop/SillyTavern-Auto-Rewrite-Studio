@@ -199,12 +199,21 @@ export function normalizeSettings(raw) {
         changed = true;
     }
     const uiDefaults = {
-        theme: 'studio',
-        showTopbarButton: true,
-        showFloatingOrb: false,
+        theme: 'ink',
+        showTopbarButton: false,
+        showFloatingOrb: true,
+        orbPos: null,
     };
     for (const [k, v] of Object.entries(uiDefaults)) {
         if (target.ui[k] === undefined) { target.ui[k] = v; changed = true; }
+    }
+    // Migrate legacy v4.0-alpha theme names to Editorial Ink themes
+    if (target.ui.theme === 'studio' || target.ui.theme === 'slate') {
+        target.ui.theme = 'ink';
+        changed = true;
+    } else if (target.ui.theme === 'paper') {
+        target.ui.theme = 'ivory';
+        changed = true;
     }
 
     if (!Array.isArray(target.promptSnapshots)) {

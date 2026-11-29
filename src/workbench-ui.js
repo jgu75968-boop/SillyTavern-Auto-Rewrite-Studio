@@ -30,16 +30,15 @@ import {
     renderSimpleMarkdown,
 } from './ui-helpers.js';
 
-const VERSION = '4.0.0';
+const VERSION = '4.1.0';
 const HOST_ID = 'starw-workbench-host';
 const TOPBAR_BTN_ID = 'starw-topbar-button';
 const MENU_ITEM_ID = 'starw-menu-item';
-const MINI_LAUNCHER_ID = 'starw-mini-launcher';
+const LEGACY_MINI_LAUNCHER_ID = 'starw-mini-launcher';
 
 const THEMES = [
-    { id: 'studio', label: '深空靛蓝' },
-    { id: 'paper', label: '暖砂纸墨' },
-    { id: 'slate', label: '暗夜翡翠' },
+    { id: 'ink', label: '墨韵夜校' },
+    { id: 'ivory', label: '宣纸清样' },
 ];
 
 const TAB_META = {
@@ -48,21 +47,21 @@ const TAB_META = {
     diff: { title: '多版本逐字对比与 AI 审析', sub: '对比初稿、二版、三版等任意版本字级增删，并调用 AI 评析改写质量' },
     promptlab: { title: '提示词迭代工坊', sub: '根据对比发现的不足，让 AI 诊断并优化修改意见或审稿提示词（支持 Diff 与回滚）' },
     library: { title: '修改意见条目仓库', sub: '多条目顺序组合，支持常驻与按预设 / 角色自动匹配，导入导出 JSON' },
-    history: { title: '审校历史与界面外观', sub: '回溯历次重写的审稿批注与耗时，定制工作台主题与快捷入口' },
+    history: { title: '审校历史与界面外观', sub: '回溯历次重写的审稿批注与耗时，定制工作台主题与悬浮球' },
 };
 
 const INHERITED_RESET = {
-    'font-family': "'MiSans','HarmonyOS Sans SC','PingFang SC','Microsoft YaHei',-apple-system,BlinkMacSystemFont,'Segoe UI','Inter',system-ui,sans-serif",
+    'font-family': "'MiSans','HarmonyOS Sans SC','PingFang SC','Microsoft YaHei',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif",
     'font-size': '14px',
     'font-weight': '400',
     'font-style': 'normal',
-    'line-height': '1.55',
+    'line-height': '1.6',
     'letter-spacing': 'normal',
     'text-align': 'left',
     'text-transform': 'none',
     'text-shadow': 'none',
     'white-space': 'normal',
-    color: '#eef2f8',
+    color: '#f2ede4',
     direction: 'ltr',
 };
 
@@ -96,9 +95,9 @@ function guardEditableArrowKeys(root) {
 
 function renderWorkbenchMarkup() {
     return `
-<div class="rw-root" id="rw_root" data-theme="studio">
-  <button type="button" class="rw-orb" id="rw_orb" title="打开正文重写 · 审校工作台" style="display:none;">
-    ${ICONS.feather}
+<div class="rw-root" id="rw_root" data-theme="ink">
+  <button type="button" class="rw-orb" id="rw_orb" title="点击打开墨韵审校工作台 · 按住可自由拖动位置" style="display:none;">
+    <span class="rw-orb-glyph">校</span>
     <span class="rw-orb-dot" id="rw_orb_dot"></span>
   </button>
 
@@ -109,62 +108,46 @@ function renderWorkbenchMarkup() {
   </div>
 
   <div class="rw-overlay" id="rw_overlay" tabindex="-1">
-    <div class="rw-shell" role="dialog" aria-modal="true" aria-label="正文重写审校工作台">
-      <aside class="rw-sidebar">
-        <div class="rw-brand">
-          <div class="rw-brand-left">
-            <div class="rw-brand-mark">${ICONS.feather}</div>
-            <div>
-              <div class="rw-brand-title">正文重写</div>
-              <div class="rw-brand-tag">REWRITE STUDIO</div>
+    <div class="rw-shell" role="dialog" aria-modal="true" aria-label="墨韵审校工作台">
+      <header class="rw-masthead">
+        <div class="rw-masthead-top">
+          <div class="rw-brand">
+            <div class="rw-seal" aria-hidden="true">校</div>
+            <div class="rw-brand-copy">
+              <div class="rw-brand-line">
+                <span class="rw-brand-title">墨韵审校 · 正文重写工作台</span>
+                <span class="rw-brand-ver">v${VERSION}</span>
+              </div>
+              <div class="rw-brand-sub" id="rw_stage_sub">${TAB_META.overview.sub}</div>
             </div>
           </div>
-          <div class="rw-mobile-actions">
-            <button type="button" class="rw-chip-btn" id="rw_mobile_theme_btn">深空靛蓝</button>
-            <button type="button" class="rw-icon-btn" id="rw_mobile_close_btn" title="关闭">${ICONS.close}</button>
-          </div>
-        </div>
 
-        <nav class="rw-nav" id="rw_nav">
-          <button type="button" class="rw-nav-btn is-active" data-tab="overview">${ICONS.overview}<span>工作室概览</span></button>
-          <button type="button" class="rw-nav-btn" data-tab="models">${ICONS.models}<span>流水线与模型</span><span class="rw-nav-badge" id="rw_badge_mode">一体化</span></button>
-          <button type="button" class="rw-nav-btn" data-tab="diff">${ICONS.diff}<span>版本对比 / AI审析</span></button>
-          <button type="button" class="rw-nav-btn" data-tab="promptlab">${ICONS.promptlab}<span>提示词工坊</span></button>
-          <button type="button" class="rw-nav-btn" data-tab="library">${ICONS.library}<span>修改意见仓库</span><span class="rw-nav-badge" id="rw_badge_lib">0</span></button>
-          <button type="button" class="rw-nav-btn" data-tab="history">${ICONS.history}<span>审校历史与外观</span></button>
-        </nav>
-
-        <div class="rw-sidebar-foot">
-          <label class="rw-power-card" title="每次新生成回复后自动执行一轮重写">
-            <span class="rw-power-label">
+          <div class="rw-head-controls">
+            <label class="rw-auto-pill" title="每次新生成回复后自动执行一轮重写">
               <span class="rw-dot" id="rw_auto_dot"></span>
-              <span id="rw_auto_text">自动重写关闭</span>
-            </span>
-            <span class="rw-switch">
-              <input type="checkbox" id="rw_auto_toggle" />
-              <span class="rw-switch-track"></span>
-            </span>
-          </label>
-          <div class="rw-foot-meta">
-            <button type="button" class="rw-chip-btn" id="rw_theme_btn" title="切换工作台主题">主题：深空靛蓝</button>
-            <span class="rw-ver-tag">v${VERSION}</span>
-          </div>
-        </div>
-      </aside>
-
-      <div class="rw-stage">
-        <header class="rw-stage-head">
-          <div>
-            <div class="rw-stage-title" id="rw_stage_title">${TAB_META.overview.title}</div>
-            <div class="rw-stage-sub" id="rw_stage_sub">${TAB_META.overview.sub}</div>
-          </div>
-          <div class="rw-head-actions">
-            <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_head_rewrite_btn">立即重写最新回复</button>
+              <span id="rw_auto_text">自动重写</span>
+              <span class="rw-switch">
+                <input type="checkbox" id="rw_auto_toggle" />
+                <span class="rw-switch-track"></span>
+              </span>
+            </label>
+            <button type="button" class="rw-chip-btn" id="rw_theme_btn" title="切换墨韵夜校 / 宣纸清样主题">墨韵夜校</button>
+            <button type="button" class="rw-btn rw-btn-sm rw-btn-primary rw-head-rewrite-desktop" id="rw_head_rewrite_btn">立即重写最新回复</button>
             <button type="button" class="rw-icon-btn" id="rw_close_btn" title="关闭 (ESC)">${ICONS.close}</button>
           </div>
-        </header>
+        </div>
 
-        <main class="rw-body">
+        <nav class="rw-pill-nav" id="rw_nav" aria-label="工作区导航">
+          <button type="button" class="rw-nav-pill is-active" data-tab="overview">${ICONS.overview}<span>工作室概览</span></button>
+          <button type="button" class="rw-nav-pill" data-tab="models">${ICONS.models}<span>流水线与模型</span><span class="rw-nav-badge" id="rw_badge_mode">一体化</span></button>
+          <button type="button" class="rw-nav-pill" data-tab="diff">${ICONS.diff}<span>版本对比 / AI审析</span></button>
+          <button type="button" class="rw-nav-pill" data-tab="promptlab">${ICONS.promptlab}<span>提示词工坊</span></button>
+          <button type="button" class="rw-nav-pill" data-tab="library">${ICONS.library}<span>修改意见仓库</span><span class="rw-nav-badge" id="rw_badge_lib">0</span></button>
+          <button type="button" class="rw-nav-pill" data-tab="history">${ICONS.history}<span>审校历史与外观</span></button>
+        </nav>
+      </header>
+
+      <main class="rw-body">
           <!-- TAB 1: 概览 -->
           <section class="rw-page is-active" data-page="overview">
             <div class="rw-card">
@@ -683,20 +666,20 @@ function renderWorkbenchMarkup() {
             <div class="rw-card">
               <div class="rw-card-head">
                 <div>
-                  <div class="rw-card-title">界面外观与工作台入口</div>
-                  <div class="rw-card-desc">类似剧情导演的独立工作台，支持 Shadow DOM 完整隔离与多入口快捷唤起（也可用 /rewrite 命令）。</div>
+                  <div class="rw-card-title">界面外观与悬浮球入口</div>
+                  <div class="rw-card-desc">采用墨韵校样独立 Shadow DOM 工作台，彻底不占酒馆扩展抽屉空间；也可随时用 /rewrite 命令唤起。</div>
                 </div>
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_ui_reset_orb_btn">重置悬浮球位置</button>
               </div>
               <div class="rw-field">
-                <label for="rw_ui_theme">工作台视觉主题</label>
+                <label for="rw_ui_theme">工作台校样主题</label>
                 <select id="rw_ui_theme" class="rw-select">
-                  <option value="studio">深空靛蓝 × 琥珀金（Studio Monitor）</option>
-                  <option value="paper">暖砂纸墨 × 勃艮第红（Script Paper）</option>
-                  <option value="slate">暗夜石墨 × 翡翠绿（Slate Console）</option>
+                  <option value="ink">墨韵夜校 · Editorial Ink（深暖炭黑 × 朱砂印红 × 松烟青）</option>
+                  <option value="ivory">宣纸清样 · Ivory Proof（月白宣纸 × 墨黑 × 朱砂批注）</option>
                 </select>
               </div>
-              ${makeSwitchRow('rw_ui_topbar', '在酒馆顶部设置栏显示快捷入口图标', '点击顶栏羽毛笔图标即可随时打开独立审校工作台')}
-              ${makeSwitchRow('rw_ui_orb', '显示右下角悬浮球入口', '适合喜欢随时唤起工作台的桌面或大屏用户')}
+              ${makeSwitchRow('rw_ui_orb', '显示可自由拖动的「校」印悬浮球（推荐）', '按住可拖动到屏幕任意位置并自动记忆坐标，轻点打开工作台')}
+              ${makeSwitchRow('rw_ui_topbar', '同时在酒馆顶部设置栏显示羽毛笔图标（可选）', '默认关闭，开启后也可从顶栏打开工作台')}
             </div>
 
             <div class="rw-card">
@@ -711,7 +694,6 @@ function renderWorkbenchMarkup() {
             </div>
           </section>
         </main>
-      </div>
     </div>
   </div>
 
@@ -749,8 +731,8 @@ export function createWorkbenchUI({
 
     let topbarTimer = null;
     let menuTimer = null;
-    let drawerTimer = null;
     let escHandler = null;
+    let orbResizeHandler = null;
     let observer = null;
     let chatResizeObserver = null;
     let bar = null;
@@ -794,9 +776,7 @@ export function createWorkbenchUI({
         const root = q('rw_root');
         if (root) root.dataset.theme = theme.id;
         const btn = q('rw_theme_btn');
-        if (btn) btn.textContent = `主题：${theme.label}`;
-        const mBtn = q('rw_mobile_theme_btn');
-        if (mBtn) mBtn.textContent = theme.label;
+        if (btn) btn.textContent = theme.label;
         const sel = q('rw_ui_theme');
         if (sel && sel.value !== theme.id) sel.value = theme.id;
     }
@@ -804,15 +784,13 @@ export function createWorkbenchUI({
     function switchTab(tab) {
         if (!TAB_META[tab]) tab = 'overview';
         activeTab = tab;
-        shadowRoot?.querySelectorAll('.rw-nav-btn').forEach(btn => {
+        shadowRoot?.querySelectorAll('.rw-nav-pill').forEach(btn => {
             btn.classList.toggle('is-active', btn.dataset.tab === tab);
         });
         shadowRoot?.querySelectorAll('.rw-page').forEach(page => {
             page.classList.toggle('is-active', page.dataset.page === tab);
         });
-        const title = q('rw_stage_title');
         const sub = q('rw_stage_sub');
-        if (title) title.textContent = TAB_META[tab].title;
         if (sub) sub.textContent = TAB_META[tab].sub;
 
         if (tab === 'overview') renderOverview();
@@ -1548,8 +1526,8 @@ export function createWorkbenchUI({
     // ========== TAB 6: HISTORY & APPEARANCE ==========
     function renderHistoryTab() {
         const cfg = getSettings();
-        const topChk = q('rw_ui_topbar'); if (topChk) topChk.checked = cfg.ui.showTopbarButton !== false;
-        const orbChk = q('rw_ui_orb'); if (orbChk) orbChk.checked = Boolean(cfg.ui.showFloatingOrb);
+        const topChk = q('rw_ui_topbar'); if (topChk) topChk.checked = Boolean(cfg.ui.showTopbarButton);
+        const orbChk = q('rw_ui_orb'); if (orbChk) orbChk.checked = cfg.ui.showFloatingOrb !== false;
         applyTheme(cfg.ui.theme);
 
         const list = q('rw_hist_list');
@@ -1610,12 +1588,61 @@ export function createWorkbenchUI({
             pressedOnOverlay = false;
         });
         on('rw_close_btn', 'click', closeWorkbench);
-        on('rw_mobile_close_btn', 'click', closeWorkbench);
-        on('rw_orb', 'click', () => openWorkbench());
         on('rw_progress_cancel', 'click', () => onCancelJob?.());
 
-        // Sidebar nav
-        q('rw_nav')?.querySelectorAll('.rw-nav-btn').forEach(btn => {
+        // Draggable Floating Orb (Pointer Events: mouse + touch, click vs drag guard, persists pos)
+        const orb = q('rw_orb');
+        if (orb) {
+            let drag = null;
+            orb.addEventListener('pointerdown', e => {
+                if (e.button !== 0 && e.pointerType === 'mouse') return;
+                const rect = orb.getBoundingClientRect();
+                drag = {
+                    pointerId: e.pointerId,
+                    startX: e.clientX,
+                    startY: e.clientY,
+                    originLeft: rect.left,
+                    originTop: rect.top,
+                    moved: false,
+                };
+                try { orb.setPointerCapture(e.pointerId); } catch {}
+            });
+            orb.addEventListener('pointermove', e => {
+                if (!drag || e.pointerId !== drag.pointerId) return;
+                const dx = e.clientX - drag.startX;
+                const dy = e.clientY - drag.startY;
+                if (!drag.moved && Math.hypot(dx, dy) > 5) {
+                    drag.moved = true;
+                    orb.classList.add('is-dragging');
+                }
+                if (!drag.moved) return;
+                const pos = clampOrbPos(drag.originLeft + dx, drag.originTop + dy);
+                orb.style.left = `${pos.x}px`;
+                orb.style.top = `${pos.y}px`;
+            });
+            const finishDrag = e => {
+                if (!drag || e.pointerId !== drag.pointerId) return;
+                const wasDragged = drag.moved;
+                drag = null;
+                orb.classList.remove('is-dragging');
+                try { orb.releasePointerCapture(e.pointerId); } catch {}
+                if (wasDragged) {
+                    const rect = orb.getBoundingClientRect();
+                    const pos = clampOrbPos(rect.left, rect.top);
+                    orb.style.left = `${pos.x}px`;
+                    orb.style.top = `${pos.y}px`;
+                    getSettings().ui.orbPos = pos;
+                    saveSettings();
+                } else {
+                    openWorkbench();
+                }
+            };
+            orb.addEventListener('pointerup', finishDrag);
+            orb.addEventListener('pointercancel', finishDrag);
+        }
+
+        // Top pill nav
+        q('rw_nav')?.querySelectorAll('.rw-nav-pill').forEach(btn => {
             btn.addEventListener('click', () => switchTab(btn.dataset.tab));
         });
 
@@ -1629,7 +1656,6 @@ export function createWorkbenchUI({
             applyTheme(next.id);
         };
         on('rw_theme_btn', 'click', cycleTheme);
-        on('rw_mobile_theme_btn', 'click', cycleTheme);
         on('rw_ui_theme', 'change', e => {
             getSettings().ui.theme = e.target.value;
             saveSettings();
@@ -1644,6 +1670,12 @@ export function createWorkbenchUI({
             getSettings().ui.showFloatingOrb = e.target.checked;
             saveSettings();
             syncOrbVisibility(e.target.checked);
+        });
+        on('rw_ui_reset_orb_btn', 'click', () => {
+            getSettings().ui.orbPos = null;
+            saveSettings();
+            applyOrbPosition();
+            globalThis.toastr?.info('已将悬浮球重置到右下角默认位置。');
         });
 
         // Auto rewrite sidebar switch
@@ -2051,9 +2083,37 @@ export function createWorkbenchUI({
         bindWorkbenchEvents();
     }
 
+    function clampOrbPos(x, y) {
+        const margin = 10;
+        const size = 48;
+        const maxX = Math.max(margin, window.innerWidth - size - margin);
+        const maxY = Math.max(margin, window.innerHeight - size - margin);
+        return {
+            x: Math.round(Math.min(maxX, Math.max(margin, Number(x) || 0))),
+            y: Math.round(Math.min(maxY, Math.max(margin, Number(y) || 0))),
+        };
+    }
+
+    function applyOrbPosition() {
+        const orb = q('rw_orb');
+        if (!orb) return;
+        const saved = getSettings().ui?.orbPos;
+        if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+            const pos = clampOrbPos(saved.x, saved.y);
+            orb.style.left = `${pos.x}px`;
+            orb.style.top = `${pos.y}px`;
+        } else {
+            const def = clampOrbPos(window.innerWidth - 66, window.innerHeight - 148);
+            orb.style.left = `${def.x}px`;
+            orb.style.top = `${def.y}px`;
+        }
+    }
+
     function syncOrbVisibility(show) {
         const orb = q('rw_orb');
-        if (orb) orb.style.display = show ? 'flex' : 'none';
+        if (!orb) return;
+        orb.style.display = show ? 'flex' : 'none';
+        if (show) applyOrbPosition();
     }
 
     function syncEntryIndicators() {
@@ -2065,9 +2125,9 @@ export function createWorkbenchUI({
             topBtn.classList.toggle('starw-active', active);
             topBtn.classList.toggle('starw-busy', v.busy);
         }
-        const miniDot = document.querySelector(`#${MINI_LAUNCHER_ID} .starw-mini-dot`);
-        if (miniDot) miniDot.classList.toggle('on', active);
 
+        const orb = q('rw_orb');
+        if (orb) orb.classList.toggle('is-busy', v.busy);
         const orbDot = q('rw_orb_dot');
         if (orbDot) orbDot.classList.toggle('is-on', active);
 
@@ -2076,7 +2136,7 @@ export function createWorkbenchUI({
         const autoDot = q('rw_auto_dot');
         if (autoDot) autoDot.classList.toggle('is-on', active);
         const autoText = q('rw_auto_text');
-        if (autoText) autoText.textContent = active ? '自动重写已开启' : '自动重写关闭';
+        if (autoText) autoText.textContent = active ? '自动重写开' : '自动重写';
 
         const modeBadge = q('rw_badge_mode');
         if (modeBadge) modeBadge.textContent = cfg.pipelineMode === 'dual' ? '双模型' : '一体化';
@@ -2144,37 +2204,6 @@ export function createWorkbenchUI({
         let attempts = 0;
         menuTimer = setInterval(() => {
             if (tryInject() || ++attempts > 60) { clearInterval(menuTimer); menuTimer = null; }
-        }, 500);
-    }
-
-    function injectMiniDrawerLauncher() {
-        if (drawerTimer) { clearInterval(drawerTimer); drawerTimer = null; }
-        const tryInject = () => {
-            if (document.getElementById(MINI_LAUNCHER_ID)) return true;
-            const host = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
-            if (!host) return false;
-            const box = document.createElement('div');
-            box.id = MINI_LAUNCHER_ID;
-            box.className = 'starw-mini-launcher';
-            box.innerHTML = `
-              <div class="starw-mini-launcher-title">
-                <span class="starw-mini-dot"></span>
-                <span>正文重写 · 审校工作台</span>
-              </div>
-              <button type="button" class="menu_button" id="starw_open_workbench_btn">打开工作台</button>`;
-            box.querySelector('#starw_open_workbench_btn')?.addEventListener('click', e => {
-                e.preventDefault();
-                e.stopPropagation();
-                openWorkbench();
-            });
-            host.appendChild(box);
-            syncEntryIndicators();
-            return true;
-        };
-        if (tryInject()) return;
-        let attempts = 0;
-        drawerTimer = setInterval(() => {
-            if (tryInject() || ++attempts > 60) { clearInterval(drawerTimer); drawerTimer = null; }
         }, 500);
     }
 
@@ -2356,8 +2385,8 @@ export function createWorkbenchUI({
         if (disposed) return;
         const cfg = getSettings();
         applyTheme(cfg.ui.theme);
-        syncOrbVisibility(Boolean(cfg.ui.showFloatingOrb));
-        syncTopBarButton(cfg.ui.showTopbarButton !== false);
+        syncOrbVisibility(cfg.ui.showFloatingOrb !== false);
+        syncTopBarButton(Boolean(cfg.ui.showTopbarButton));
         syncEntryIndicators();
         if (isOpen) {
             if (activeTab === 'overview') renderOverview();
@@ -2368,12 +2397,15 @@ export function createWorkbenchUI({
 
     function install() {
         ensureShadowWorkbench();
+        // Clean up any legacy extensions-drawer entries so we never occupy the extensions drawer
+        document.getElementById(LEGACY_MINI_LAUNCHER_ID)?.remove();
+        document.getElementById('auto-rewrite-settings-entry')?.remove();
+
         const cfg = getSettings();
         applyTheme(cfg.ui.theme);
-        syncTopBarButton(cfg.ui.showTopbarButton !== false);
-        syncOrbVisibility(Boolean(cfg.ui.showFloatingOrb));
+        syncTopBarButton(Boolean(cfg.ui.showTopbarButton));
+        syncOrbVisibility(cfg.ui.showFloatingOrb !== false);
         injectWandMenuEntry();
-        injectMiniDrawerLauncher();
 
         if (!escHandler) {
             escHandler = e => {
@@ -2385,6 +2417,11 @@ export function createWorkbenchUI({
                 }
             };
             window.addEventListener('keydown', escHandler);
+        }
+
+        if (!orbResizeHandler) {
+            orbResizeHandler = () => applyOrbPosition();
+            window.addEventListener('resize', orbResizeHandler);
         }
 
         const chat = document.getElementById('chat');
@@ -2407,8 +2444,8 @@ export function createWorkbenchUI({
         labState.abort?.abort();
         if (topbarTimer) { clearInterval(topbarTimer); topbarTimer = null; }
         if (menuTimer) { clearInterval(menuTimer); menuTimer = null; }
-        if (drawerTimer) { clearInterval(drawerTimer); drawerTimer = null; }
         if (escHandler) { window.removeEventListener('keydown', escHandler); escHandler = null; }
+        if (orbResizeHandler) { window.removeEventListener('resize', orbResizeHandler); orbResizeHandler = null; }
         observer?.disconnect(); observer = null;
         chatResizeObserver?.disconnect(); chatResizeObserver = null;
         if (frame) { cancelAnimationFrame(frame); frame = null; }
@@ -2416,7 +2453,7 @@ export function createWorkbenchUI({
         inlineNetworkLabel?.classList.remove('auto-rewrite-inline-network');
         document.getElementById(TOPBAR_BTN_ID)?.remove();
         document.getElementById(MENU_ITEM_ID)?.closest('.extension_container')?.remove();
-        document.getElementById(MINI_LAUNCHER_ID)?.remove();
+        document.getElementById(LEGACY_MINI_LAUNCHER_ID)?.remove();
         document.getElementById(HOST_ID)?.remove();
         bar?.remove();
         shadowRoot = null;
