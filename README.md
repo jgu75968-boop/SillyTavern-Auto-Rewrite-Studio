@@ -45,5 +45,31 @@
 ### 方式一：酒馆内通过 GitHub 一键安装（推荐）
 1. 打开 SillyTavern → **扩展（Extensions）** → **安装扩展（Install Extension）**。
 2. 粘贴本仓库地址：
-   ```text
-   https://github.com/<你的用户名>/<你的仓库名>
+
+```text
+https://github.com/<你的用户名>/<你的仓库名>
+```
+
+3. 安装完成后刷新页面，点击顶部设置栏的羽毛笔图标或输入 `/rewrite` 即可打开独立工作台。
+
+### 方式二：手动下载安装
+将仓库内所有文件放到 SillyTavern 第三方扩展目录（如 `SillyTavern/data/default-user/extensions/SillyTavern-Auto-Rewrite-Studio`），刷新浏览器即可。
+
+> **迁移提示**：如果之前安装过原版 `SillyTavern-Auto-Rewrite`，请先卸载或禁用旧版避免重复触发。本扩展保持原有 `rewrite_writer` 配置命名空间，你原有的修改意见条目库与绑定关系会自动继承。
+
+---
+
+## 快捷指令
+
+| 命令 | 说明 |
+| --- | --- |
+| `/rewrite` | 打开「正文重写 · 审校工作台」独立界面 |
+| `/rewrite-diff` | 直接打开多版本逐字对比与 AI 审析页 |
+| `/rewrite-now` | 立即对当前最新一条 AI 回复执行一轮重写 |
+
+---
+
+## 致谢与许可
+
+- 原项目与同楼重写 / MVU 兼容底层架构来自 [wujimol/SillyTavern-Auto-Rewrite](https://github.com/wujimol/SillyTavern-Auto-Rewrite)。
+- 本项目继续遵循 **AGPL-3.0** 开源协议，详见 [LICENSE](LICENSE)。
