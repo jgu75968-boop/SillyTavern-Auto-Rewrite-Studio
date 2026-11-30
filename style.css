@@ -89,6 +89,7 @@
   font-weight: 600;
   cursor: pointer;
   line-height: 1.4;
+  touch-action: manipulation;
   transition: border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease;
 }
 
@@ -180,6 +181,7 @@
 
 .auto-rewrite-quick-input {
   flex: 1;
+  min-width: 0;
   min-height: 30px;
   max-height: 96px;
   resize: none;
@@ -191,6 +193,47 @@
   font-size: 12.5px;
   line-height: 1.45;
   outline: none;
+}
+
+@media (max-width: 680px) {
+  .auto-rewrite-bar-row {
+    gap: 6px;
+  }
+
+  .auto-rewrite-btn {
+    min-height: 32px;
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  .auto-rewrite-auto-label {
+    min-height: 32px;
+    padding: 4px 6px;
+    touch-action: manipulation;
+  }
+
+  .auto-rewrite-meta {
+    margin-left: 0;
+    flex-basis: 100%;
+    padding-top: 2px;
+  }
+
+  .auto-rewrite-quick-box {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    padding: 8px;
+  }
+
+  .auto-rewrite-quick-input {
+    order: -1;
+    flex: 0 0 100%;
+    width: 100%;
+    min-height: 44px;
+    max-height: 120px;
+    font-size: 16px;
+    padding: 7px 10px;
+  }
 }
 
 .auto-rewrite-quick-dot {
@@ -222,4 +265,269 @@
   font-weight: 700;
   color: #dc5542;
   margin-bottom: 4px;
+}
+
+/* ========== Editorial Ink Collapsible Rewrite-Plan Card ([data-arw-plan]) ========== */
+/* Hosted in extension stylesheet so <pre> collapsible cards stay styled even if in-message <style> is stripped */
+.mes_text [data-arw-plan] {
+  --ap-ink: var(--SmartThemeBodyColor, #f0ebe2);
+  --ap-accent: #dc5542;
+  --ap-jade: #3fa27f;
+  --ap-line: rgba(240, 235, 226, 0.16);
+  --ap-line-hi: rgba(220, 85, 66, 0.5);
+  --ap-bg: rgba(240, 235, 226, 0.045);
+  --ap-head: linear-gradient(105deg, rgba(220, 85, 66, 0.15), rgba(63, 162, 127, 0.07) 58%, transparent);
+  --ap-body: rgba(240, 235, 226, 0.025);
+  display: block;
+  margin: 8px 0 14px;
+  font-size: 13.8px;
+  line-height: 1.78;
+  color: var(--ap-ink);
+}
+
+.mes_text [data-arw-plan] p:empty {
+  display: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.mes_text [data-arw-plan] details {
+  position: relative;
+  border: 1px solid var(--ap-line);
+  border-left: 3px solid var(--ap-accent);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--ap-bg);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.mes_text [data-arw-plan] details:hover,
+.mes_text [data-arw-plan] details[open] {
+  border-color: var(--ap-line-hi);
+}
+
+.mes_text [data-arw-plan] details[open] {
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+}
+
+.mes_text [data-arw-plan] summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  background: var(--ap-head);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background 0.18s ease;
+}
+
+.mes_text [data-arw-plan] summary::-webkit-details-marker {
+  display: none;
+}
+
+.mes_text [data-arw-plan] summary::marker {
+  display: none;
+  content: '';
+}
+
+.mes_text [data-arw-plan] summary:hover {
+  background: linear-gradient(105deg, rgba(220, 85, 66, 0.22), rgba(63, 162, 127, 0.1) 58%, transparent);
+}
+
+.mes_text [data-arw-plan] details[open] summary {
+  border-bottom: 1px solid var(--ap-line);
+}
+
+.mes_text [data-arw-seal] {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--ap-accent);
+  color: #fffaf7;
+  font-family: 'Source Han Serif SC', 'Noto Serif SC', 'Songti SC', Georgia, serif;
+  font-size: 14px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22), 0 2px 8px rgba(220, 85, 66, 0.34);
+}
+
+.mes_text [data-arw-meta] {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.mes_text [data-arw-tag] {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--ap-accent);
+  background: rgba(220, 85, 66, 0.14);
+  border: 1px solid rgba(220, 85, 66, 0.36);
+}
+
+.mes_text [data-arw-title] {
+  min-width: 0;
+  font-family: 'Source Han Serif SC', 'Noto Serif SC', 'Songti SC', Georgia, serif;
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: 0.02em;
+  color: var(--ap-ink);
+  overflow-wrap: anywhere;
+}
+
+.mes_text [data-arw-title]:empty {
+  display: none;
+}
+
+.mes_text [data-arw-title]:not(:empty) + [data-arw-fallback] {
+  display: none;
+}
+
+.mes_text [data-arw-fallback] {
+  font-family: 'Source Han Serif SC', 'Noto Serif SC', 'Songti SC', Georgia, serif;
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: 0.02em;
+  color: var(--ap-ink);
+}
+
+.mes_text [data-arw-act] {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--ap-ink);
+  opacity: 0.85;
+  background: rgba(240, 235, 226, 0.08);
+  border: 1px solid var(--ap-line);
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, opacity 0.18s ease;
+}
+
+.mes_text [data-arw-close-lbl] {
+  display: none;
+}
+
+.mes_text [data-arw-plan] details[open] [data-arw-act] {
+  opacity: 1;
+  color: #fffaf7;
+  border-color: var(--ap-accent);
+  background: var(--ap-accent);
+}
+
+.mes_text [data-arw-plan] details[open] [data-arw-open-lbl] {
+  display: none;
+}
+
+.mes_text [data-arw-plan] details[open] [data-arw-close-lbl] {
+  display: inline;
+}
+
+.mes_text [data-arw-body] {
+  padding: 15px 18px 17px;
+  background: var(--ap-body);
+  max-height: 60vh;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(220, 85, 66, 0.45) transparent;
+}
+
+.mes_text [data-arw-body] h1,
+.mes_text [data-arw-body] h2,
+.mes_text [data-arw-body] h3 {
+  margin: 13px 0 8px;
+  font-family: 'Source Han Serif SC', 'Noto Serif SC', 'Songti SC', Georgia, serif;
+  font-size: 1.06em;
+  font-weight: 700;
+  color: var(--ap-accent);
+  letter-spacing: 0.03em;
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--ap-line);
+}
+
+.mes_text [data-arw-body] h4,
+.mes_text [data-arw-body] h5 {
+  margin: 13px 0 7px;
+  padding: 4px 10px;
+  border-left: 2.5px solid var(--ap-jade);
+  border-radius: 0 6px 6px 0;
+  background: rgba(63, 162, 127, 0.11);
+  font-size: 0.96em;
+  font-weight: 700;
+  color: var(--ap-ink);
+}
+
+.mes_text [data-arw-body] p {
+  margin: 0 0 8px;
+  text-align: justify;
+}
+
+.mes_text [data-arw-body] strong,
+.mes_text [data-arw-body] b {
+  color: #f49b8e;
+  font-weight: 700;
+}
+
+.mes_text [data-arw-body] ol,
+.mes_text [data-arw-body] ul {
+  margin: 6px 0 10px;
+  padding-left: 1.45em;
+}
+
+.mes_text [data-arw-body] li {
+  margin: 5px 0;
+}
+
+.mes_text [data-arw-body] li::marker {
+  color: var(--ap-accent);
+  font-weight: 700;
+}
+
+.mes_text [data-arw-body] blockquote {
+  margin: 8px 0;
+  padding: 7px 12px;
+  border-left: 2.5px solid var(--ap-accent);
+  background: rgba(220, 85, 66, 0.08);
+  border-radius: 0 7px 7px 0;
+}
+
+@media (max-width: 520px) {
+  .mes_text [data-arw-plan] summary {
+    padding: 8px 11px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .mes_text [data-arw-seal] {
+    width: 24px;
+    height: 24px;
+    font-size: 13px;
+  }
+
+  .mes_text [data-arw-body] {
+    padding: 12px 13px;
+    max-height: 54vh;
+    max-height: 54dvh;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
 }

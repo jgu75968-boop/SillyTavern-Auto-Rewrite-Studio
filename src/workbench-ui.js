@@ -432,11 +432,11 @@ function renderWorkbenchMarkup() {
           <section class="rw-page" data-page="diff">
             <div class="rw-card">
               <div class="rw-row-between">
-                <div class="rw-field" style="flex:1; min-width:220px;">
+                <div class="rw-field rw-diff-floor-field">
                   <label for="rw_diff_floor">选择聊天楼层</label>
                   <select id="rw_diff_floor" class="rw-select"></select>
                 </div>
-                <div class="rw-row" style="align-self:flex-end;">
+                <div class="rw-row rw-diff-floor-actions">
                   <button type="button" class="rw-btn rw-btn-sm" id="rw_diff_refresh_btn">刷新楼层</button>
                   <button type="button" class="rw-btn rw-btn-sm" id="rw_diff_first_last_btn">初稿 vs 最新</button>
                   <button type="button" class="rw-btn rw-btn-sm" id="rw_diff_swap_btn">对调 A / B</button>
@@ -649,7 +649,7 @@ function renderWorkbenchMarkup() {
                   </div>
 
                   <div class="rw-grid-3">
-                    <div class="rw-field" style="grid-column: span 2;">
+                    <div class="rw-field rw-span-2">
                       <label for="rw_lib_name">条目名称</label>
                       <input type="text" id="rw_lib_name" class="rw-input" />
                     </div>
@@ -842,6 +842,23 @@ export function createWorkbenchUI({
         if (sel && sel.value !== theme.id) sel.value = theme.id;
     }
 
+    function isMobileViewport() {
+        const vw = window.visualViewport?.width || window.innerWidth || 1024;
+        const vh = window.visualViewport?.height || window.innerHeight || 768;
+        return vw <= 820 || vh <= 540;
+    }
+
+    function syncVisualViewportVars() {
+        const root = q('rw_root');
+        if (!root) return;
+        const hasDialog = Boolean(q('rw_dialog_host')?.children.length);
+        if (isMobileViewport() && (isOpen || hasDialog) && window.visualViewport?.height) {
+            root.style.setProperty('--rw-vvh', `${Math.round(window.visualViewport.height)}px`);
+        } else {
+            root.style.removeProperty('--rw-vvh');
+        }
+    }
+
     function switchTab(tab) {
         if (!TAB_META[tab]) tab = 'overview';
         activeTab = tab;
@@ -851,6 +868,10 @@ export function createWorkbenchUI({
         shadowRoot?.querySelectorAll('.rw-page').forEach(page => {
             page.classList.toggle('is-active', page.dataset.page === tab);
         });
+        const activePill = shadowRoot?.querySelector(`.rw-nav-pill[data-tab="${tab}"]`);
+        if (activePill && typeof activePill.scrollIntoView === 'function') {
+            activePill.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+        }
         const sub = q('rw_stage_sub');
         if (sub) sub.textContent = TAB_META[tab].sub;
 
@@ -871,6 +892,7 @@ export function createWorkbenchUI({
             diffState.targetSwipe = opts.targetSwipe ?? null;
         }
         isOpen = true;
+        syncVisualViewportVars();
         const overlay = q('rw_overlay');
         if (overlay) {
             overlay.style.visibility = '';
@@ -883,6 +905,7 @@ export function createWorkbenchUI({
 
     function closeWorkbench() {
         isOpen = false;
+        syncVisualViewportVars();
         const overlay = q('rw_overlay');
         if (overlay) {
             overlay.classList.remove('is-open');
@@ -898,6 +921,7 @@ export function createWorkbenchUI({
     function closeDialog() {
         const host = q('rw_dialog_host');
         if (host) host.innerHTML = '';
+        syncVisualViewportVars();
     }
 
     function openDialog(title, bodyHtml, buttons = []) {
@@ -915,6 +939,7 @@ export function createWorkbenchUI({
               <div class="rw-dialog-foot" id="rw_dialog_foot"></div>
             </div>
           </div>`;
+        syncVisualViewportVars();
         const foot = q('rw_dialog_foot');
         const cancelAction = buttons.find(b => b.isCancel)?.onClick ?? closeDialog;
         q('rw_dialog_x')?.addEventListener('click', () => cancelAction());
@@ -1566,6 +1591,11 @@ export function createWorkbenchUI({
                     el.addEventListener('click', () => {
                         selectedLibId = el.dataset.libId;
                         renderLibraryTab();
+                        if (isMobileViewport()) {
+                            requestAnimationFrame(() => {
+                                q('rw_lib_editor_card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                            });
+                        }
                     });
                 });
             }
@@ -1731,7 +1761,8 @@ export function createWorkbenchUI({
                 if (!drag || e.pointerId !== drag.pointerId) return;
                 const dx = e.clientX - drag.startX;
                 const dy = e.clientY - drag.startY;
-                if (!drag.moved && Math.hypot(dx, dy) > 5) {
+                const threshold = e.pointerType === 'mouse' ? 5 : 10;
+                if (!drag.moved && Math.hypot(dx, dy) > threshold) {
                     drag.moved = true;
                     orb.classList.add('is-dragging');
                 }
@@ -1751,7 +1782,7 @@ export function createWorkbenchUI({
                     const pos = clampOrbPos(rect.left, rect.top);
                     orb.style.left = `${pos.x}px`;
                     orb.style.top = `${pos.y}px`;
-                    getSettings().ui.orbPos = pos;
+                    getSettings().ui[orbPosKey()] = pos;
                     saveSettings();
                 } else {
                     openWorkbench();
@@ -1793,6 +1824,7 @@ export function createWorkbenchUI({
         });
         on('rw_ui_reset_orb_btn', 'click', () => {
             getSettings().ui.orbPos = null;
+            getSettings().ui.orbPosMobile = null;
             saveSettings();
             applyOrbPosition();
             globalThis.toastr?.info('已将悬浮球重置到右下角默认位置。');
@@ -2297,11 +2329,19 @@ export function createWorkbenchUI({
         bindWorkbenchEvents();
     }
 
+    function orbPosKey() {
+        return isMobileViewport() ? 'orbPosMobile' : 'orbPos';
+    }
+
     function clampOrbPos(x, y) {
-        const margin = 10;
-        const size = 48;
-        const maxX = Math.max(margin, window.innerWidth - size - margin);
-        const maxY = Math.max(margin, window.innerHeight - size - margin);
+        const mobile = isMobileViewport();
+        const margin = mobile ? 8 : 10;
+        const bottomClearance = mobile ? 14 : 10;
+        const size = mobile ? 44 : 48;
+        const vw = window.visualViewport?.width || window.innerWidth || 1024;
+        const vh = window.visualViewport?.height || window.innerHeight || 768;
+        const maxX = Math.max(margin, vw - size - margin);
+        const maxY = Math.max(margin, vh - size - bottomClearance);
         return {
             x: Math.round(Math.min(maxX, Math.max(margin, Number(x) || 0))),
             y: Math.round(Math.min(maxY, Math.max(margin, Number(y) || 0))),
@@ -2311,13 +2351,18 @@ export function createWorkbenchUI({
     function applyOrbPosition() {
         const orb = q('rw_orb');
         if (!orb) return;
-        const saved = getSettings().ui?.orbPos;
+        const saved = getSettings().ui?.[orbPosKey()];
         if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
             const pos = clampOrbPos(saved.x, saved.y);
             orb.style.left = `${pos.x}px`;
             orb.style.top = `${pos.y}px`;
         } else {
-            const def = clampOrbPos(window.innerWidth - 66, window.innerHeight - 148);
+            const vw = window.visualViewport?.width || window.innerWidth || 1024;
+            const vh = window.visualViewport?.height || window.innerHeight || 768;
+            const mobile = isMobileViewport();
+            const def = mobile
+                ? clampOrbPos(vw - 54, Math.max(72, vh - 164))
+                : clampOrbPos(vw - 66, vh - 148);
             orb.style.left = `${def.x}px`;
             orb.style.top = `${def.y}px`;
         }
@@ -2801,8 +2846,12 @@ export function createWorkbenchUI({
         }
 
         if (!orbResizeHandler) {
-            orbResizeHandler = () => applyOrbPosition();
+            orbResizeHandler = () => {
+                applyOrbPosition();
+                syncVisualViewportVars();
+            };
             window.addEventListener('resize', orbResizeHandler);
+            window.visualViewport?.addEventListener('resize', orbResizeHandler);
         }
 
         const chat = document.getElementById('chat');
@@ -2834,7 +2883,11 @@ export function createWorkbenchUI({
         if (menuTimer) { clearInterval(menuTimer); menuTimer = null; }
         if (updateTimer) { clearTimeout(updateTimer); updateTimer = null; }
         if (escHandler) { window.removeEventListener('keydown', escHandler); escHandler = null; }
-        if (orbResizeHandler) { window.removeEventListener('resize', orbResizeHandler); orbResizeHandler = null; }
+        if (orbResizeHandler) {
+            window.removeEventListener('resize', orbResizeHandler);
+            window.visualViewport?.removeEventListener('resize', orbResizeHandler);
+            orbResizeHandler = null;
+        }
         observer?.disconnect(); observer = null;
         chatResizeObserver?.disconnect(); chatResizeObserver = null;
         if (frame) { cancelAnimationFrame(frame); frame = null; }

@@ -369,4 +369,21 @@ test('combineCrossPassResults catches position bias when judge always praises ri
     assert.equal(consistent.finalWinner, 'base');
 });
 
+console.log('\n8) Mobile Responsive & Version Sync Guard Tests');
+test('manifest.json version matches updater.js CURRENT_VERSION and mobile CSS contracts hold', () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
+    const updaterSrc = fs.readFileSync(path.join(rootDir, 'src/updater.js'), 'utf8');
+    assert.ok(updaterSrc.includes(`CURRENT_VERSION = '${manifest.version}'`), 'manifest.json and updater.js version mismatch');
+
+    const wbCss = fs.readFileSync(path.join(rootDir, 'workbench.css'), 'utf8');
+    const stCss = fs.readFileSync(path.join(rootDir, 'style.css'), 'utf8');
+    const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+    assert.ok(wbCss.includes('@media (max-width: 820px), (max-height: 540px)'));
+    assert.ok(wbCss.includes('var(--rw-vvh, 100dvh)'));
+    assert.ok(wbCss.includes('font-size: 16px;'));
+    assert.ok(!wbJs.includes('grid-column: span 2'), 'inline grid-column span 2 breaks mobile single-column grid');
+    assert.ok(wbJs.includes('orbPosMobile'));
+    assert.ok(stCss.includes('@media (max-width: 680px)'));
+});
+
 console.log(`\nAll ${passed} tests passed!`);

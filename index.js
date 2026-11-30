@@ -166,6 +166,7 @@ export function normalizeSettings(raw) {
         showTopbarButton: false,
         showFloatingOrb: true,
         orbPos: null,
+        orbPosMobile: null,
         autoCheckUpdate: true,
     };
     for (const [k, v] of Object.entries(uiDefaults)) {
