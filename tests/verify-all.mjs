@@ -382,6 +382,7 @@ test('manifest.json version matches updater.js CURRENT_VERSION and mobile CSS co
     assert.ok(wbCss.includes('var(--rw-vvh, 100dvh)'));
     assert.ok(wbCss.includes('font-size: 16px;'));
     assert.ok(!wbJs.includes('grid-column: span 2'), 'inline grid-column span 2 breaks mobile single-column grid');
+    assert.ok(!wbJs.includes('scrollIntoView('), 'scrollIntoView leaks horizontal scroll to body/html in Shadow DOM');
     assert.ok(wbJs.includes('orbPosMobile'));
     assert.ok(stCss.includes('@media (max-width: 680px)'));
 });

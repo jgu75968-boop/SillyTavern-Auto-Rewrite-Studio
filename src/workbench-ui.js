@@ -868,9 +868,11 @@ export function createWorkbenchUI({
         shadowRoot?.querySelectorAll('.rw-page').forEach(page => {
             page.classList.toggle('is-active', page.dataset.page === tab);
         });
-        const activePill = shadowRoot?.querySelector(`.rw-nav-pill[data-tab="${tab}"]`);
-        if (activePill && typeof activePill.scrollIntoView === 'function') {
-            activePill.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+        const nav = q('rw_nav');
+        const activePill = nav?.querySelector(`.rw-nav-pill[data-tab="${tab}"]`);
+        if (nav && activePill && nav.scrollWidth > nav.clientWidth + 2 && typeof nav.scrollTo === 'function') {
+            const targetLeft = activePill.offsetLeft - (nav.clientWidth - activePill.offsetWidth) / 2;
+            nav.scrollTo({ left: Math.max(0, targetLeft), behavior: 'smooth' });
         }
         const sub = q('rw_stage_sub');
         if (sub) sub.textContent = TAB_META[tab].sub;
@@ -1593,7 +1595,12 @@ export function createWorkbenchUI({
                         renderLibraryTab();
                         if (isMobileViewport()) {
                             requestAnimationFrame(() => {
-                                q('rw_lib_editor_card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                                const bodyEl = shadowRoot?.querySelector('.rw-body');
+                                const card = q('rw_lib_editor_card');
+                                if (bodyEl && card && typeof bodyEl.scrollTo === 'function') {
+                                    const top = card.offsetTop - bodyEl.offsetTop - 8;
+                                    bodyEl.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+                                }
                             });
                         }
                     });
