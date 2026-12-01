@@ -88,6 +88,101 @@ export function renderSimpleMarkdown(md) {
     return out.join('');
 }
 
+/**
+ * Extracts an optional first-line title (### Title or 【Title】) and body from a <pre> rewrite plan.
+ */
+export function parseRewritePlanBlock(rawText) {
+    const normalized = String(rawText ?? '').replace(/\r\n/g, '\n').trim();
+    if (!normalized) return { title: '', body: '', charCount: 0 };
+    const lines = normalized.split('\n');
+    const first = lines[0].trim();
+    let title = '';
+    let body = normalized;
+
+    const headingMatch = first.match(/^#{1,6}\s+(.+)$/);
+    const bracketMatch = !headingMatch ? first.match(/^【([^】]{1,80})】\s*$/) : null;
+    if (headingMatch && lines.length > 1) {
+        title = headingMatch[1].trim();
+        body = lines.slice(1).join('\n').trim();
+    } else if (bracketMatch && lines.length > 1) {
+        title = bracketMatch[1].trim();
+        body = lines.slice(1).join('\n').trim();
+    }
+
+    const charCount = (body || normalized).replace(/\s+/g, '').length;
+    return { title, body: body || normalized, charCount };
+}
+
+/**
+ * Renders <pre> rewrite planning notes into safe editorial HTML (supports Chinese section headers & lists).
+ */
+export function renderRewritePlanMarkdown(src) {
+    const lines = String(src ?? '').replace(/\r\n/g, '\n').split('\n');
+    const out = [];
+    let inUl = false;
+    let inOl = false;
+    let inQuote = false;
+
+    const closeLists = () => {
+        if (inUl) { out.push('</ul>'); inUl = false; }
+        if (inOl) { out.push('</ol>'); inOl = false; }
+        if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+    };
+
+    const inline = raw => escapeHtml(raw)
+        .replace(/`([^`]+)`/g, (_, g) => `<code>${g}</code>`)
+        .replace(/\*\*(.+?)\*\*/g, (_, g) => `<strong>${g}</strong>`)
+        .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, (_, pre, g) => `${pre}<em>${g}</em>`);
+
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) {
+            closeLists();
+            continue;
+        }
+        if (/^#{1,3}\s+/.test(line)) {
+            closeLists();
+            out.push(`<h3>${inline(line.replace(/^#{1,3}\s+/, ''))}</h3>`);
+            continue;
+        }
+        if (/^#{4,6}\s+/.test(line)) {
+            closeLists();
+            out.push(`<h4>${inline(line.replace(/^#{4,6}\s+/, ''))}</h4>`);
+            continue;
+        }
+        if (/^[一二三四五六七八九十]+[、.]/.test(line) && line.length < 56) {
+            closeLists();
+            out.push(`<h4>${inline(line)}</h4>`);
+            continue;
+        }
+        if (/^>\s?/.test(line)) {
+            if (inUl) { out.push('</ul>'); inUl = false; }
+            if (inOl) { out.push('</ol>'); inOl = false; }
+            if (!inQuote) { out.push('<blockquote>'); inQuote = true; }
+            out.push(`<p>${inline(line.replace(/^>\s?/, ''))}</p>`);
+            continue;
+        }
+        if (/^[-*•]\s+/.test(line)) {
+            if (inOl) { out.push('</ol>'); inOl = false; }
+            if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+            if (!inUl) { out.push('<ul>'); inUl = true; }
+            out.push(`<li>${inline(line.replace(/^[-*•]\s+/, ''))}</li>`);
+            continue;
+        }
+        if (/^\d+[.)、]\s+/.test(line)) {
+            if (inUl) { out.push('</ul>'); inUl = false; }
+            if (inQuote) { out.push('</blockquote>'); inQuote = false; }
+            if (!inOl) { out.push('<ol>'); inOl = true; }
+            out.push(`<li>${inline(line.replace(/^\d+[.)、]\s+/, ''))}</li>`);
+            continue;
+        }
+        closeLists();
+        out.push(`<p>${inline(line)}</p>`);
+    }
+    closeLists();
+    return out.join('');
+}
+
 function renderSegments(segments, filterType = null) {
     return segments
         .filter(seg => !filterType || seg.type === 'equal' || seg.type === filterType)

@@ -26,7 +26,9 @@ import {
     escapeHtml,
     formatDuration,
     formatTimeShort,
+    parseRewritePlanBlock,
     renderDiffHtml,
+    renderRewritePlanMarkdown,
     renderSimpleMarkdown,
 } from './ui-helpers.js';
 
@@ -756,6 +758,7 @@ function renderWorkbenchMarkup() {
                 </select>
               </div>
               ${makeSwitchRow('rw_ui_orb', '显示可自由拖动的「校」印悬浮球（推荐）', '按住可拖动到屏幕任意位置并自动记忆坐标，轻点打开工作台')}
+              ${makeSwitchRow('rw_ui_beautify_pre', '内置美化 <pre> 重写规划折叠卡（推荐，无需额外正则）', '直接把正文里的 <pre> 规划块折叠成「墨韵校样」卡片，自动从绘绘绘绘草稿本等预设折叠卡中剥离，不吞正文、全历史楼层生效')}
               ${makeSwitchRow('rw_ui_topbar', '同时在酒馆顶部设置栏显示羽毛笔图标（可选）', '默认关闭，开启后也可从顶栏打开工作台')}
               ${makeSwitchRow('rw_ui_auto_update', '启动时自动静默检测 GitHub 新版本', '检测到新版本时会在工作台顶栏与悬浮球右上角亮起红点提醒')}
             </div>
@@ -1816,6 +1819,7 @@ export function createWorkbenchUI({
         const cfg = getSettings();
         const topChk = q('rw_ui_topbar'); if (topChk) topChk.checked = Boolean(cfg.ui.showTopbarButton);
         const orbChk = q('rw_ui_orb'); if (orbChk) orbChk.checked = cfg.ui.showFloatingOrb !== false;
+        const preChk = q('rw_ui_beautify_pre'); if (preChk) preChk.checked = cfg.ui.beautifyPrePlan !== false;
         const updChk = q('rw_ui_auto_update'); if (updChk) updChk.checked = cfg.ui.autoCheckUpdate !== false;
         applyTheme(cfg.ui.theme);
         renderUpdateBadge();
@@ -1961,6 +1965,12 @@ export function createWorkbenchUI({
             getSettings().ui.showFloatingOrb = e.target.checked;
             saveSettings();
             syncOrbVisibility(e.target.checked);
+        });
+        on('rw_ui_beautify_pre', 'change', e => {
+            getSettings().ui.beautifyPrePlan = e.target.checked;
+            saveSettings();
+            if (e.target.checked) decorateRewritePlanCards();
+            else globalThis.toastr?.info('已关闭内置 <pre> 美化，刷新楼层或页面后恢复原始显示。');
         });
         on('rw_ui_reset_orb_btn', 'click', () => {
             getSettings().ui.orbPos = null;
@@ -2966,10 +2976,99 @@ export function createWorkbenchUI({
         if (!v.idle && !v.busy && !poll) poll = setTimeout(() => { poll = null; refresh(); }, 250);
     }
 
+    function trimLeadingEmptyNodes(container) {
+        if (!container) return;
+        while (container.firstChild) {
+            const node = container.firstChild;
+            if (node.nodeType === Node.TEXT_NODE) {
+                const trimmed = (node.textContent || '').replace(/^\s+/, '');
+                if (!trimmed) {
+                    node.remove();
+                    continue;
+                }
+                node.textContent = trimmed;
+                break;
+            }
+            if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'BR') {
+                node.remove();
+                continue;
+            }
+            if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'P' && !node.textContent.trim() && !node.querySelector('img,svg,iframe,details')) {
+                node.remove();
+                continue;
+            }
+            break;
+        }
+    }
+
+    function hoistOutOfOuterDetails(card, mesText) {
+        let outerDetails = card?.parentElement?.closest('details');
+        if (!outerDetails || !mesText.contains(outerDetails)) return;
+        while (outerDetails.parentElement?.closest('details') && mesText.contains(outerDetails.parentElement.closest('details'))) {
+            outerDetails = outerDetails.parentElement.closest('details');
+        }
+        const formerParent = card.parentElement;
+        outerDetails.before(card);
+        trimLeadingEmptyNodes(formerParent);
+    }
+
+    function buildNativeRewritePlanCard(rawText) {
+        const parsed = parseRewritePlanBlock(rawText);
+        const titleText = parsed.title || '墨韵校样 · 重写规划与审视';
+        const bodyHtml = renderRewritePlanMarkdown(parsed.body);
+        const wrap = document.createElement('div');
+        wrap.setAttribute('data-arw-plan', '1');
+        wrap.setAttribute('data-arw-native', '1');
+        wrap.innerHTML = `<details><summary>`
+            + `<span data-arw-seal="1">校</span>`
+            + `<span data-arw-meta="1">`
+            + `<span data-arw-tag="1">重写规划</span>`
+            + `<span data-arw-title="1">${escapeHtml(titleText)}</span>`
+            + `<span data-arw-count="1">${parsed.charCount} 字</span>`
+            + `</span>`
+            + `<span data-arw-act="1"><span data-arw-open-lbl="1">展开规划 ▾</span><span data-arw-close-lbl="1">收起规划 ▴</span></span>`
+            + `</summary><div data-arw-body="1">${bodyHtml}</div></details>`;
+        return wrap;
+    }
+
+    function decorateRewritePlanCards() {
+        if (disposed || getSettings().ui?.beautifyPrePlan === false) return;
+        const chat = document.getElementById('chat');
+        if (!chat) return;
+        const isGenerating = document.body?.dataset?.generating === 'true';
+
+        const messages = chat.querySelectorAll(':scope > .mes');
+        for (const mes of messages) {
+            if (mes.getAttribute('is_user') === 'true' || mes.getAttribute('is_system') === 'true') continue;
+            if (isGenerating && mes.classList.contains('last_mes')) continue;
+            const mesText = mes.querySelector('.mes_text');
+            if (!mesText) continue;
+
+            // 1) Convert bare <pre> blocks (excluding Markdown <pre><code> blocks) into Editorial Ink collapsible cards
+            const pres = [...mesText.querySelectorAll('pre')];
+            for (const pre of pres) {
+                if (pre.closest('[data-arw-plan]')) continue;
+                if (pre.querySelector('code')) continue;
+                const rawText = pre.textContent || '';
+                if (rawText.trim().length < 24) continue;
+                const card = buildNativeRewritePlanCard(rawText);
+                pre.replaceWith(card);
+                hoistOutOfOuterDetails(card, mesText);
+            }
+
+            // 2) Hoist any [data-arw-plan] card swallowed inside a preset <details> (e.g. 绘绘绘绘 草稿本)
+            const existingCards = [...mesText.querySelectorAll('[data-arw-plan]')];
+            for (const card of existingCards) {
+                hoistOutOfOuterDetails(card, mesText);
+            }
+        }
+    }
+
     function refresh() {
         if (disposed || frame) return;
         frame = requestAnimationFrame(() => {
             frame = null;
+            decorateRewritePlanCards();
             renderBar();
             if (isOpen && activeTab === 'overview') renderOverview();
         });

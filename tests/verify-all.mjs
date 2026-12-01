@@ -15,7 +15,7 @@ registerHooks({
 });
 
 import { computeTextDiff, extractProse, summarizeChangesForAI, tokenizeText } from '../src/diff-engine.js';
-import { escapeHtml, renderDiffHtml, renderSimpleMarkdown } from '../src/ui-helpers.js';
+import { escapeHtml, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
 const {
     findTurnUserInput,
     gatherCriticContext,
@@ -436,6 +436,44 @@ test('critic-cache saves, reloads, tracks Stage-2 429 failure, edits, and isolat
     // Delete removes cache entry cleanly
     assert.equal(deleteCritiqueCache(baseKey, mockStorage), true);
     assert.equal(getCritiqueCache(baseKey, mockStorage), null);
+});
+
+console.log('\n10) <pre> Collapsible Card Regex Replacement Tests');
+test('iframe & static regex JSON avoid $1 collision and preserve **bold** and `code` text', () => {
+    const iframeRegex = JSON.parse(fs.readFileSync(path.join(rootDir, 'regex/regex-墨韵校样-重写规划折叠卡（酒馆助手iframe版）.json'), 'utf8'));
+    const staticRegex = JSON.parse(fs.readFileSync(path.join(rootDir, 'regex/regex-墨韵校样-重写规划折叠卡.json'), 'utf8'));
+    for (const rx of [iframeRegex, staticRegex]) {
+        assert.ok(!rx.replaceString.includes('$1'), `${rx.scriptName} must not contain raw $1 in replaceString`);
+    }
+    assert.ok(iframeRegex.replaceString.includes('list-style:decimal'));
+    assert.ok(iframeRegex.replaceString.includes('list-style:disc'));
+
+    // Simulate exact SillyTavern regex replacement on a real <pre> block
+    const m = iframeRegex.findRegex.match(/^\/([\s\S]+)\/([a-z]*)$/);
+    assert.ok(m, 'findRegex format valid');
+    const re = new RegExp(m[1], m[2]);
+    const sample = '<pre>\n一、无视当前队伍实力\n1. **修为与底蕴天差地别**：陆衍舟是48级四环魂宗，`玄渊赤霄剑`。\n</pre>';
+    const replaced = sample.replace(re, iframeRegex.replaceString);
+    assert.ok(!replaced.includes('<strong>pre</strong>'), 'Outer $1 must not leak into <strong>');
+    assert.ok(!replaced.includes('<code>pre</code>'), 'Outer $1 must not leak into <code>');
+    const scriptMatch = replaced.match(/<script>([\s\S]*?)<\/script>/);
+    const bodyMatch = replaced.match(/<textarea id="raw_b" hidden>([\s\S]*?)<\/textarea>/);
+    assert.ok(scriptMatch && bodyMatch);
+    // Execute the inline md() parser from the generated HTML
+    const mdFn = new Function(`${scriptMatch[1].split('const rawT=')[0]}; return md;` )();
+    const html = mdFn(bodyMatch[1].trim());
+    assert.ok(html.includes('<strong>修为与底蕴天差地别</strong>'), `Expected bold text preserved, got: ${html}`);
+    assert.ok(html.includes('<code>玄渊赤霄剑</code>'), `Expected code text preserved, got: ${html}`);
+
+    // Verify native DOM beautifier helpers handle titles, Chinese headers, bold, code, lists & XSS escaping
+    const parsed = parseRewritePlanBlock('【本轮重审规划】\n一、核心问题\n1. **修为与底蕴天差地别**：`玄渊赤霄剑` <script>alert(1)</script>');
+    assert.equal(parsed.title, '本轮重审规划');
+    assert.ok(parsed.charCount > 10);
+    const nativeHtml = renderRewritePlanMarkdown(parsed.body);
+    assert.ok(nativeHtml.includes('<h4>一、核心问题</h4>'));
+    assert.ok(nativeHtml.includes('<strong>修为与底蕴天差地别</strong>'));
+    assert.ok(nativeHtml.includes('<code>玄渊赤霄剑</code>'));
+    assert.ok(!nativeHtml.includes('<script>'));
 });
 
 console.log(`\nAll ${passed} tests passed!`);

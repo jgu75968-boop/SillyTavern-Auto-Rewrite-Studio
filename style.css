@@ -293,6 +293,7 @@
   margin: 8px 0 14px;
   font-size: 13.8px;
   line-height: 1.78;
+  white-space: normal;
   color: var(--ap-ink);
 }
 
@@ -416,6 +417,12 @@
   color: var(--ap-ink);
 }
 
+.mes_text [data-arw-count] {
+  font-size: 11px;
+  color: var(--SmartThemeEmColor, #9d9488);
+  margin-left: 2px;
+}
+
 .mes_text [data-arw-act] {
   flex: none;
   margin-left: auto;
@@ -458,6 +465,8 @@
   background: var(--ap-body);
   max-height: 60vh;
   overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: normal;
   scrollbar-width: thin;
   scrollbar-color: rgba(220, 85, 66, 0.45) transparent;
 }
@@ -498,10 +507,31 @@
   font-weight: 700;
 }
 
-.mes_text [data-arw-body] ol,
+.mes_text [data-arw-body] ol {
+  margin: 6px 0 10px;
+  padding-left: 1.6em;
+  list-style: decimal;
+}
+
 .mes_text [data-arw-body] ul {
   margin: 6px 0 10px;
   padding-left: 1.45em;
+  list-style: disc;
+}
+
+.mes_text [data-arw-body] code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(220, 85, 66, 0.14);
+  font-size: 0.9em;
+}
+
+.mes_text [data-arw-body] > *:first-child {
+  margin-top: 0;
+}
+
+.mes_text [data-arw-body] > *:last-child {
+  margin-bottom: 0;
 }
 
 .mes_text [data-arw-body] li {

@@ -176,6 +176,7 @@ export function normalizeSettings(raw) {
         orbPos: null,
         orbPosMobile: null,
         autoCheckUpdate: true,
+        beautifyPrePlan: true,
     };
     for (const [k, v] of Object.entries(uiDefaults)) {
         if (target.ui[k] === undefined) { target.ui[k] = v; changed = true; }
