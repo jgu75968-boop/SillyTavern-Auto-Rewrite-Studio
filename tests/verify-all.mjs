@@ -29,6 +29,7 @@ const {
     markCritiqueStage2Result,
     deleteCritiqueCache,
 } = await import('../src/critic-cache.js');
+const { createStaleStreamGuard } = await import('../src/stream-guard.js');
 const { compareSemver } = await import('../src/updater.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
 const {
@@ -168,6 +169,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/aux-api.js',
         'src/critic-engine.js',
         'src/critic-cache.js',
+        'src/stream-guard.js',
         'src/diff-engine.js',
         'src/ai-analyzer.js',
         'src/builtin-prompts.js',
@@ -474,6 +476,35 @@ test('iframe & static regex JSON avoid $1 collision and preserve **bold** and `c
     assert.ok(nativeHtml.includes('<strong>修为与底蕴天差地别</strong>'));
     assert.ok(nativeHtml.includes('<code>玄渊赤霄剑</code>'));
     assert.ok(!nativeHtml.includes('<script>'));
+});
+
+console.log('\n11) Leaked StreamingProcessor Guard Tests (Fix Stuck "正在完成回复收尾")');
+test('stream-guard unblocks zombie isStopped / aborted / stuck-finished streams without breaking live streams', () => {
+    const guard = createStaleStreamGuard({ stoppedGraceMs: 400, abortedGraceMs: 600, finishedGraceMs: 3000 });
+
+    // 1. Live active stream -> always '正在生成回复'
+    const live = { isStopped: false, isFinished: false, abortController: { signal: { aborted: false } } };
+    assert.equal(guard.classify(live, { isSendPress: true, now: 1000 }), '正在生成回复');
+    assert.equal(guard.classify(live, { isSendPress: true, now: 9000 }), '正在生成回复');
+
+    // 2. SillyTavern onErrorStreaming() leak: isStopped=true, isSendPress=false, streamingProcessor never nulled
+    const leakedStopped = { isStopped: true, isFinished: false, abortController: { signal: { aborted: true } } };
+    assert.equal(guard.classify(leakedStopped, { isSendPress: false, now: 10000 }), '正在完成回复收尾');
+    assert.equal(guard.classify(leakedStopped, { isSendPress: false, now: 10200 }), '正在完成回复收尾');
+    assert.equal(guard.classify(leakedStopped, { isSendPress: false, now: 10450 }), '');
+
+    // 3. Normal brief finalization: stays blocked under 3s, auto-unblocks if leaked > 3s
+    const finished = { isStopped: false, isFinished: true, abortController: { signal: { aborted: false } } };
+    assert.equal(guard.classify(finished, { isSendPress: false, now: 20000 }), '正在完成回复收尾');
+    assert.equal(guard.classify(finished, { isSendPress: false, now: 21500 }), '正在完成回复收尾');
+    // Saving pauses timer so we never falsely unblock during chat save
+    assert.equal(guard.classify(finished, { isSendPress: false, isChatSaving: true, now: 25000 }), '正在完成回复收尾');
+    assert.equal(guard.classify(finished, { isSendPress: false, now: 26000 }), '正在完成回复收尾');
+    assert.equal(guard.classify(finished, { isSendPress: false, now: 29100 }), '');
+
+    // 4. Brand-new stream object starts fresh
+    const fresh = { isStopped: false, isFinished: false, abortController: { signal: { aborted: false } } };
+    assert.equal(guard.classify(fresh, { isSendPress: true, now: 30000 }), '正在生成回复');
 });
 
 console.log(`\nAll ${passed} tests passed!`);

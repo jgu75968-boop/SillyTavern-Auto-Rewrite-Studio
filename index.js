@@ -19,6 +19,7 @@ import {
     saveCritiqueCache,
     updateCritiqueCacheText,
 } from './src/critic-cache.js';
+import { createStaleStreamGuard } from './src/stream-guard.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
     DEFAULT_FEEDBACK,
@@ -45,6 +46,7 @@ let status = '等待下一次生成';
 const subscriptions = [];
 const quickDrafts = new Map();
 const routing = createModelRouting();
+const streamGuard = createStaleStreamGuard();
 
 function defaultAuxCustomApi(temp = 0.5) {
     return {
@@ -262,9 +264,12 @@ function composerBusy() {
 
 function rewriteBlocker(ctx = getContext()) {
     if (core.isChatSaving) return '正在保存聊天';
-    const stream = ctx.streamingProcessor;
-    if (stream?.isFinished || stream?.isFinalizing || stream?.isStopped) return '正在完成回复收尾';
-    if (core.is_send_press || stream) return '正在生成回复';
+    const streamStatus = streamGuard.classify(ctx.streamingProcessor, {
+        isSendPress: Boolean(core.is_send_press),
+        isChatSaving: Boolean(core.isChatSaving),
+        isSwiping: core.swipeState === SWIPE_STATE.SWIPING,
+    });
+    if (streamStatus) return streamStatus;
     if (core.swipeState === SWIPE_STATE.SWIPING) return '正在切换回复版本';
     if (core.swipeState === SWIPE_STATE.EDITING
         || document.querySelector('#chat :is(.edit_textarea, .reasoning_edit_textarea, .mes_edit_textarea)')) return '正在编辑消息';
@@ -1275,6 +1280,7 @@ function resumeBackgroundWork() {
 
 export function disable() {
     installed = false;
+    streamGuard.reset();
     clearPending();
     cycle = null;
     scheduler?.dispose();
