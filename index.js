@@ -11,7 +11,14 @@ import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuC
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
-import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, runCriticStage } from './src/critic-engine.js';
+import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, findTurnUserInput, runCriticStage } from './src/critic-engine.js';
+import {
+    deleteCritiqueCache,
+    getCritiqueCache,
+    markCritiqueStage2Result,
+    saveCritiqueCache,
+    updateCritiqueCacheText,
+} from './src/critic-cache.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
     DEFAULT_FEEDBACK,
@@ -120,6 +127,7 @@ export function normalizeSettings(raw) {
         draftDelivery: 'in_chat',
         includeBaseFeedbackInHandoff: false,
         reviewBeforeRewrite: false,
+        cacheCritique: true,
         systemPrompt: DEFAULT_CRITIC_SYSTEM_PROMPT,
         handoffTemplate: DEFAULT_DUAL_HANDOFF_TEMPLATE,
     };
@@ -370,6 +378,27 @@ function getRevisionHistory() {
     return records;
 }
 
+function getSavedCritiqueForReply(reply) {
+    if (!reply?.key || typeof reply.text !== 'string') return null;
+    return getCritiqueCache({
+        chatKey: reply.key,
+        floorIndex: reply.index,
+        swipeId: reply.swipeId,
+        draftText: reply.text,
+    });
+}
+
+function saveCritiqueForReply(reply, payload = {}) {
+    if (!reply?.key || typeof reply.text !== 'string') return null;
+    return saveCritiqueCache({
+        chatKey: reply.key,
+        floorIndex: reply.index,
+        swipeId: reply.swipeId,
+        draftText: reply.text,
+        ...payload,
+    });
+}
+
 function view() {
     const ctx = getContext();
     const reply = running && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source
@@ -380,13 +409,18 @@ function view() {
     const waiting = Boolean(manualWait && reply && manualWait.key === reply.key && manualWait.index === reply.index);
     const busyComposer = composerBusy();
     const swipeCount = reply?.message?.swipes?.length || 1;
+    const activePipeline = running?.pipelineMode || settings().pipelineMode;
+    const savedCritique = activePipeline === 'dual' && !running && reply
+        ? getSavedCritiqueForReply(reply)
+        : null;
     return {
         reply,
         link: running ? null : versionLink(reply),
         status,
         busy: Boolean(running),
         stage: running?.stage || '',
-        pipelineMode: running?.pipelineMode || settings().pipelineMode,
+        pipelineMode: activePipeline,
+        savedCritique,
         cancelled: Boolean(running?.cancelled),
         stopping: Boolean(running?.stopRequested),
         stopped: Boolean(saved?.stopped),
@@ -428,7 +462,7 @@ async function openVersions() {
 let manualWaitId = 0;
 let manualWait = null;
 
-async function manualRewrite(attempt) {
+async function manualRewrite(attempt, options = {}) {
     if (running) return;
     const ctx = getContext();
     let reply = latestReply(ctx);
@@ -479,7 +513,65 @@ async function manualRewrite(attempt) {
     }
     clearPending();
     if (cycle) cycle.attempted = true;
-    void rewrite(reply, false);
+    void rewrite(reply, false, null, options);
+}
+
+async function reuseSavedCritiqueRewrite(attempt = null, overrideCritique = null) {
+    if (settings().pipelineMode !== 'dual') {
+        globalThis.toastr?.info('复用已保存审稿意见仅适用于「双模型分离（独立审稿）」模式。');
+        return;
+    }
+    const reply = attempt || latestReply(getContext());
+    if (!reply) {
+        globalThis.toastr?.info('当前单人聊天暂无可重写的最新回复。');
+        return;
+    }
+    if (typeof overrideCritique === 'string' && overrideCritique.trim()) {
+        updateCritiqueCacheText({
+            chatKey: reply.key,
+            floorIndex: reply.index,
+            swipeId: reply.swipeId,
+            draftText: reply.text,
+            critique: overrideCritique.trim(),
+        });
+    }
+    const saved = getSavedCritiqueForReply(reply);
+    if (!saved) {
+        globalThis.toastr?.info('当前回复暂无已保存的独立审稿意见，请先执行一次审稿。');
+        ui?.refresh();
+        return;
+    }
+    await manualRewrite(reply, { reuseCritique: true });
+}
+
+function saveCritiqueEditForReply(attempt, newText) {
+    const reply = attempt || latestReply(getContext());
+    if (!reply) return null;
+    const clean = String(newText ?? '').trim();
+    if (!clean) return null;
+    const updated = updateCritiqueCacheText({
+        chatKey: reply.key,
+        floorIndex: reply.index,
+        swipeId: reply.swipeId,
+        draftText: reply.text,
+        critique: clean,
+    });
+    ui?.sync();
+    ui?.refresh();
+    return updated;
+}
+
+function clearSavedCritiqueForReply(attempt) {
+    const reply = attempt || latestReply(getContext());
+    if (!reply) return false;
+    const ok = deleteCritiqueCache({
+        chatKey: reply.key,
+        floorIndex: reply.index,
+        swipeId: reply.swipeId,
+    });
+    ui?.sync();
+    ui?.refresh();
+    return ok;
 }
 
 async function applyQuickAndRewrite(text, mode = 'append') {
@@ -577,7 +669,7 @@ function appendFeedback(ctx, text, job) {
     return { message, index };
 }
 
-async function rewrite(attempt, automatic = true, notice = null) {
+async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     if (running) { notice?.finish(false); return; }
     const ctx = getContext();
     const cfg = settings();
@@ -602,6 +694,7 @@ async function rewrite(attempt, automatic = true, notice = null) {
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const isDual = cfg.pipelineMode === 'dual';
+    const reuseRequested = isDual && Boolean(options?.reuseCritique);
     const job = {
         id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
         key: attempt.key,
@@ -611,10 +704,13 @@ async function rewrite(attempt, automatic = true, notice = null) {
         original: structuredClone(attempt.message),
         prefix: ctx.chat.slice(0, attempt.index),
         cancelled: false,
+        savedOnlyCancel: false,
         generating: false,
         automatic,
         pipelineMode: isDual ? 'dual' : 'unified',
-        stage: isDual ? 'critique' : 'rewrite',
+        stage: isDual && !reuseRequested ? 'critique' : 'rewrite',
+        reusedCritique: reuseRequested,
+        critiqueSaved: false,
         critique: '',
         criticModel: '',
         criticElapsedMs: 0,
@@ -631,49 +727,109 @@ async function rewrite(attempt, automatic = true, notice = null) {
     try {
         let finalFeedbackToRewriter = feedback;
 
-        // ===== Stage 1 (Dual Mode): Independent Critic Model =====
+        // ===== Stage 1 (Dual Mode): Independent Critic Model (or Reuse Saved Critique) =====
         if (isDual) {
-            job.criticAbort = new AbortController();
-            const criticLabel = describeAuxConfig(cfg.critic);
-            setStatus(`阶段 1/2 独立审稿 · ${criticLabel}`);
-            const criticRes = await runCriticStage({
-                draftText: attempt.text,
-                targetIndex: attempt.index,
-                baseFeedback,
-                quickText,
-                quickMode,
-                criticConfig: cfg.critic,
-                signal: job.criticAbort.signal,
-            });
-            job.criticAbort = null;
-            if (!sameJob(job)) throw new Error('审稿已取消或聊天已变化');
+            let acceptedCritique = '';
+            let criticModelLabel = '';
+            let criticElapsedMs = 0;
+            let resolvedUserInput = '';
 
-            let acceptedCritique = criticRes.critique;
-            if (cfg.critic.reviewBeforeRewrite && typeof ui?.confirmCritique === 'function') {
-                setStatus('等待确认审稿意见…');
-                const decision = await ui.confirmCritique({
-                    critique: acceptedCritique,
-                    modelLabel: criticRes.modelLabel,
-                    elapsedMs: criticRes.elapsedMs,
-                    draftText: attempt.text,
-                });
-                if (!decision?.confirmed || !sameJob(job)) {
-                    job.cancelled = true;
-                    throw new Error('已取消本次审稿重写');
+            if (reuseRequested) {
+                const cached = typeof options.reuseCritique === 'object'
+                    ? options.reuseCritique
+                    : getSavedCritiqueForReply(attempt);
+                if (!cached || !String(cached.critique || '').trim()) {
+                    throw new Error('未找到当前回复对应的已保存审稿意见，请先执行一次独立审稿');
                 }
-                acceptedCritique = String(decision.critique || acceptedCritique).trim();
+                acceptedCritique = String(cached.critique).trim();
+                criticModelLabel = cached.criticModel
+                    ? (cached.criticModel.includes('已保存复用') ? cached.criticModel : `${cached.criticModel}（已保存复用）`)
+                    : '已保存审稿意见';
+                criticElapsedMs = Number(cached.criticElapsedMs) || 0;
+                resolvedUserInput = cached.userInput || findTurnUserInput(ctx.chat, attempt.index).text;
+                job.critiqueSaved = true;
+                setStatus('已加载保存的审稿意见，直接进入阶段 2/2 重写');
+            } else {
+                job.criticAbort = new AbortController();
+                const criticLabel = describeAuxConfig(cfg.critic);
+                setStatus(`阶段 1/2 独立审稿 · ${criticLabel}`);
+                const criticRes = await runCriticStage({
+                    draftText: attempt.text,
+                    targetIndex: attempt.index,
+                    baseFeedback,
+                    quickText,
+                    quickMode,
+                    criticConfig: cfg.critic,
+                    signal: job.criticAbort.signal,
+                });
+                job.criticAbort = null;
+                if (!sameJob(job)) throw new Error('审稿已取消或聊天已变化');
+
+                acceptedCritique = String(criticRes.critique || '').trim();
+                criticModelLabel = criticRes.modelLabel;
+                criticElapsedMs = criticRes.elapsedMs;
+                resolvedUserInput = criticRes.userInput;
+
+                // Persist Stage 1 critique immediately so a Stage 2 429/timeout/error never loses it
+                if (cfg.critic.cacheCritique !== false && acceptedCritique) {
+                    saveCritiqueForReply(attempt, {
+                        critique: acceptedCritique,
+                        userInput: resolvedUserInput,
+                        criticModel: criticModelLabel,
+                        criticElapsedMs,
+                        baseFeedback,
+                        quickText,
+                        stage2Failed: false,
+                        lastError: '',
+                    });
+                    job.critiqueSaved = true;
+                }
+
+                if (cfg.critic.reviewBeforeRewrite && typeof ui?.confirmCritique === 'function') {
+                    setStatus('等待确认审稿意见…');
+                    const decision = await ui.confirmCritique({
+                        critique: acceptedCritique,
+                        modelLabel: criticModelLabel,
+                        elapsedMs: criticElapsedMs,
+                        draftText: attempt.text,
+                        canSaveOnly: cfg.critic.cacheCritique !== false,
+                    });
+                    const editedText = String(decision?.critique ?? '').trim();
+                    if (cfg.critic.cacheCritique !== false && editedText) {
+                        saveCritiqueForReply(attempt, {
+                            critique: editedText,
+                            userInput: resolvedUserInput,
+                            criticModel: criticModelLabel,
+                            criticElapsedMs,
+                            baseFeedback,
+                            quickText,
+                            stage2Failed: false,
+                            lastError: '',
+                        });
+                        job.critiqueSaved = true;
+                    }
+                    if (!decision?.confirmed || !sameJob(job)) {
+                        job.cancelled = true;
+                        if (decision?.savedOnly) {
+                            job.savedOnlyCancel = true;
+                            throw new Error('审稿意见已暂存');
+                        }
+                        throw new Error('已取消本次审稿重写');
+                    }
+                    acceptedCritique = editedText || acceptedCritique;
+                }
             }
 
             job.critique = acceptedCritique;
-            job.criticModel = criticRes.modelLabel;
-            job.criticElapsedMs = criticRes.elapsedMs;
+            job.criticModel = criticModelLabel;
+            job.criticElapsedMs = criticElapsedMs;
 
             const delivery = cfg.critic.draftDelivery || 'in_chat';
             job.skipInplaceDraft = delivery === 'inline_text';
             finalFeedbackToRewriter = buildRewriteInstructionFromCritique({
                 critique: acceptedCritique,
                 draftText: attempt.text,
-                userInput: criticRes.userInput,
+                userInput: resolvedUserInput,
                 baseFeedback,
                 quickText,
                 handoffTemplate: cfg.critic.handoffTemplate,
@@ -743,6 +899,16 @@ async function rewrite(attempt, automatic = true, notice = null) {
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
         job.completed = true;
+        if (isDual && job.critiqueSaved) {
+            markCritiqueStage2Result({
+                chatKey: job.key,
+                floorIndex: job.index,
+                swipeId: job.attempt.swipeId,
+                draftText: job.attempt.text,
+                failed: false,
+                error: '',
+            });
+        }
         if (!job.stopRequested && !job.cancelled && job.quickUsedText) {
             const currentQuick = getQuickDraft(job.key);
             if (currentQuick.text.trim() === job.quickUsedText) {
@@ -752,7 +918,9 @@ async function rewrite(attempt, automatic = true, notice = null) {
         }
         setStatus(job.stopRequested
             ? '已停止，当前重写稿已保留，原稿仍在上一版'
-            : (isDual ? '双模型审校重写已完成，可在工作台查看字级对比' : '重写已完成，原稿已保存为上一版'));
+            : (isDual
+                ? (job.reusedCritique ? '已复用保存的审稿意见完成重写，可在工作台查看字级对比' : '双模型审校重写已完成，可在工作台查看字级对比')
+                : '重写已完成，原稿已保存为上一版'));
         if (job.mvuPending) {
             globalThis.toastr?.info(job.stopRequested
                 ? '重写稿已保留；变量尚未解析完成，暂沿用本轮初始状态，请在正文完整后重新解析变量。'
@@ -760,6 +928,16 @@ async function rewrite(attempt, automatic = true, notice = null) {
         }
     } catch (error) {
         job.timing.finishedAt ??= Date.now();
+        if (isDual && job.critiqueSaved && !job.savedOnlyCancel && !job.completed) {
+            markCritiqueStage2Result({
+                chatKey: job.key,
+                floorIndex: job.index,
+                swipeId: job.attempt.swipeId,
+                draftText: job.attempt.text,
+                failed: true,
+                error: error?.message || '阶段 2 重写未完成',
+            });
+        }
         if (!job.settled && job.stopRequested && job.stoppedDraft && sameJob(job)) {
             setStatus('已停止，重写稿已保留，收尾未完成；请保留正文并刷新恢复');
             globalThis.toastr?.warning(status);
@@ -768,8 +946,18 @@ async function rewrite(attempt, automatic = true, notice = null) {
                 ? await (job.inplace ? restoreInplace(job) : restore(job)).catch(cleanupError => { console.error('[Auto Rewrite] Cleanup', cleanupError); return false; })
                 : true;
             if (installed && chatKey() === job.key) {
-                setStatus(restored ? (job.cancelled ? '重写已取消，原稿已恢复' : '重写未完成，原稿已保留') : '聊天已变化，保留记录供检查，未覆盖新内容');
-                if (!job.cancelled) globalThis.toastr?.warning(`${status}：${error.message}`);
+                if (job.savedOnlyCancel) {
+                    setStatus('审稿意见已保存，点「复用审稿重写」可免重审直接重写');
+                    globalThis.toastr?.success('审稿意见已暂存！切好模型或随时点击「复用审稿重写」即可直接执行阶段 2。', '墨韵审校');
+                } else {
+                    const savedHint = isDual && job.critiqueSaved ? '（审稿意见已保存，点「复用审稿重试」免重跑第一轮）' : '';
+                    setStatus(restored
+                        ? (job.cancelled
+                            ? (isDual && job.critiqueSaved ? '重写已取消，原稿与审稿意见均已保留' : '重写已取消，原稿已恢复')
+                            : `重写未完成，原稿已保留${savedHint}`)
+                        : '聊天已变化，保留记录供检查，未覆盖新内容');
+                    if (!job.cancelled) globalThis.toastr?.warning(`${status}：${error.message}`);
+                }
             }
         } else if (installed && chatKey() === job.key) {
             setStatus('回复版本已保留，保存或界面更新未完成');
@@ -809,6 +997,7 @@ function registerSlashCommands(ctx) {
         { name: 'rewrite', helpString: '打开「正文重写 · 审校工作台」独立界面。', callback: async () => { ui?.openWorkbench?.('overview'); return ''; } },
         { name: 'rewrite-diff', helpString: '打开「正文重写 · 审校工作台」的多版本对比与 AI 审析页。', callback: async () => { ui?.openWorkbench?.('diff'); return ''; } },
         { name: 'rewrite-now', helpString: '立即重写当前最新一条 AI 回复。', callback: async () => { await manualRewrite(); return ''; } },
+        { name: 'rewrite-reuse', helpString: '双模型模式下跳过阶段 1，直接复用本楼已保存的审稿意见执行阶段 2 重写。', callback: async () => { await reuseSavedCritiqueRewrite(); return ''; } },
     ];
     for (const def of commands) {
         try {
@@ -867,6 +1056,9 @@ export function enable() {
         restorePromptSnapshot,
         onVersions: openVersions,
         onRewrite: manualRewrite,
+        onReuseCritiqueRewrite: reuseSavedCritiqueRewrite,
+        onSaveCritiqueEdit: saveCritiqueEditForReply,
+        onClearSavedCritique: clearSavedCritiqueForReply,
         onCancelJob: cancelOngoingJob,
         onApplyQuickAndRewrite: applyQuickAndRewrite,
         onJump: jump,

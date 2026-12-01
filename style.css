@@ -113,6 +113,17 @@
   color: #6cd4ae;
 }
 
+.auto-rewrite-btn.is-reuse {
+  background: rgba(63, 162, 127, 0.2);
+  border-color: rgba(63, 162, 127, 0.56);
+  color: #7ee3bd;
+}
+
+.auto-rewrite-btn.is-reuse:hover:not(:disabled) {
+  background: rgba(63, 162, 127, 0.28);
+  border-color: #3fa27f;
+}
+
 .auto-rewrite-mode-badge {
   display: inline-flex;
   align-items: center;

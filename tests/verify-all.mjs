@@ -22,6 +22,13 @@ const {
     buildCriticMessages,
     buildRewriteInstructionFromCritique,
 } = await import('../src/critic-engine.js');
+const {
+    saveCritiqueCache,
+    getCritiqueCache,
+    updateCritiqueCacheText,
+    markCritiqueStage2Result,
+    deleteCritiqueCache,
+} = await import('../src/critic-cache.js');
 const { compareSemver } = await import('../src/updater.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
 const {
@@ -160,6 +167,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'background-scheduler.js',
         'src/aux-api.js',
         'src/critic-engine.js',
+        'src/critic-cache.js',
         'src/diff-engine.js',
         'src/ai-analyzer.js',
         'src/builtin-prompts.js',
@@ -385,6 +393,49 @@ test('manifest.json version matches updater.js CURRENT_VERSION and mobile CSS co
     assert.ok(!wbJs.includes('scrollIntoView('), 'scrollIntoView leaks horizontal scroll to body/html in Shadow DOM');
     assert.ok(wbJs.includes('orbPosMobile'));
     assert.ok(stCss.includes('@media (max-width: 680px)'));
+});
+
+console.log('\n9) Dual-Model Critique Cache Persistence & Hash Isolation Tests');
+test('critic-cache saves, reloads, tracks Stage-2 429 failure, edits, and isolates by draft hash/swipe', () => {
+    const storeMap = new Map();
+    const mockStorage = {
+        getItem: k => (storeMap.has(k) ? storeMap.get(k) : null),
+        setItem: (k, v) => { storeMap.set(k, String(v)); },
+        removeItem: k => { storeMap.delete(k); },
+    };
+
+    const baseKey = { chatKey: '|0|chat-1', floorIndex: 4, swipeId: 0, draftText: '这是原始初稿正文。' };
+    const saved = saveCritiqueCache({
+        ...baseKey,
+        critique: '1. 删除第三句过度描写；2. 修正台词语气。',
+        userInput: '带她去买糖葫芦',
+        criticModel: 'Claude Sonnet 4',
+        criticElapsedMs: 6200,
+    }, mockStorage);
+    assert.ok(saved && saved.critique.includes('删除第三句'));
+
+    // Exact match succeeds
+    const loaded = getCritiqueCache(baseKey, mockStorage);
+    assert.equal(loaded?.userInput, '带她去买糖葫芦');
+    assert.equal(loaded?.stage2Failed, false);
+
+    // Stage 2 429 failure marks stage2Failed and stores error message
+    const failed = markCritiqueStage2Result({ ...baseKey, failed: true, error: 'HTTP 429 Too Many Requests' }, mockStorage);
+    assert.equal(failed?.stage2Failed, true);
+    assert.ok(failed?.lastError.includes('429'));
+
+    // User edits saved critique before retrying Stage 2
+    const edited = updateCritiqueCacheText({ ...baseKey, critique: '1. 精简台词；2. 加快节奏。' }, mockStorage);
+    assert.equal(edited?.critique, '1. 精简台词；2. 加快节奏。');
+    assert.equal(getCritiqueCache(baseKey, mockStorage)?.critique, '1. 精简台词；2. 加快节奏。');
+
+    // Different draft text (edited message) or different swipeId must NOT match stale critique
+    assert.equal(getCritiqueCache({ ...baseKey, draftText: '手动修改后的正文。' }, mockStorage), null);
+    assert.equal(getCritiqueCache({ ...baseKey, swipeId: 1 }, mockStorage), null);
+
+    // Delete removes cache entry cleanly
+    assert.equal(deleteCritiqueCache(baseKey, mockStorage), true);
+    assert.equal(getCritiqueCache(baseKey, mockStorage), null);
 });
 
 console.log(`\nAll ${passed} tests passed!`);

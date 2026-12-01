@@ -184,6 +184,27 @@ function renderWorkbenchMarkup() {
               <div class="rw-row" id="rw_ov_compat_pills"></div>
             </div>
 
+            <div class="rw-card" id="rw_ov_saved_critique_card" style="display:none;">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">已暂存的独立审稿意见（免重跑第一轮）</div>
+                  <div class="rw-card-desc" id="rw_ov_saved_critique_desc">阶段 2 遇到 429 / 报错或需要更换重写模型时，可直接复用此审稿意见执行重写。</div>
+                </div>
+                <div class="rw-row" id="rw_ov_saved_critique_pills"></div>
+              </div>
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-ok" id="rw_ov_reuse_btn">跳过审稿 · 直接执行阶段 2 重写</button>
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_ov_edit_critique_btn">查看 / 编辑审稿意见</button>
+                <button type="button" class="rw-btn rw-btn-sm rw-btn-danger" id="rw_ov_clear_critique_btn">清除暂存</button>
+              </div>
+              <details class="rw-details">
+                <summary><span>预览已保存的审稿意见</span><span class="rw-pill" id="rw_ov_saved_critique_chars">0 字</span></summary>
+                <div class="rw-details-body">
+                  <pre class="rw-pre" id="rw_ov_saved_critique_preview"></pre>
+                </div>
+              </details>
+            </div>
+
             <div class="rw-card">
               <div class="rw-card-head">
                 <div>
@@ -321,6 +342,7 @@ function renderWorkbenchMarkup() {
                 </select>
               </div>
 
+              ${makeSwitchRow('rw_critic_cache', '自动保存独立审稿意见（阶段 2 失败 / 429 可免重审重试）', '阶段 1 审稿完成后自动持久化暂存；阶段 2 重写报错或换模型时，可一键跳过第一轮直接重试')}
               ${makeSwitchRow('rw_critic_review_confirm', '审稿完成后先弹窗确认，再发给重写模型', '开启后可审阅、删改独立审稿模型给出的批注，确认满意再开始写新正文')}
               ${makeSwitchRow('rw_critic_inc_card', '审稿时附带角色卡与玩家人设摘要', '帮助审稿模型判断人物是否 OOC 或违背设定')}
               ${makeSwitchRow('rw_critic_inc_world', '审稿时附带当前激活世界书条目（蓝灯 + 命中绿灯）', '防止审稿模型误判世界观设定与剧情前提')}
@@ -767,6 +789,9 @@ export function createWorkbenchUI({
     restorePromptSnapshot,
     onVersions,
     onRewrite,
+    onReuseCritiqueRewrite,
+    onSaveCritiqueEdit,
+    onClearSavedCritique,
     onCancelJob,
     onApplyQuickAndRewrite,
     onJump,
@@ -958,7 +983,7 @@ export function createWorkbenchUI({
     /**
      * Interactive review modal used in dual-model mode when `reviewBeforeRewrite` is enabled.
      */
-    function confirmCritique({ critique, modelLabel, elapsedMs, draftText }) {
+    function confirmCritique({ critique, modelLabel, elapsedMs, draftText, canSaveOnly = true }) {
         return new Promise(resolve => {
             let settled = false;
             const finish = res => {
@@ -978,18 +1003,96 @@ export function createWorkbenchUI({
                 <summary><span>展开对照原初稿</span><span class="rw-pill">${String(draftText || '').length} 字</span></summary>
                 <div class="rw-details-body"><pre class="rw-pre">${escapeHtml(draftText || '')}</pre></div>
               </details>`;
-            openDialog('独立审稿意见确认（阶段 1 → 阶段 2）', body, [
+            const buttons = [
                 { label: '取消本次重写', isCancel: true, onClick: () => finish({ confirmed: false }) },
-                {
-                    label: '按此意见开始重写',
-                    className: 'rw-btn-primary',
+            ];
+            if (canSaveOnly) {
+                buttons.push({
+                    label: '仅保存审稿，稍后重写',
                     onClick: () => {
                         const text = q('rw_confirm_critique_ta')?.value ?? critique;
-                        finish({ confirmed: true, critique: text });
+                        finish({ confirmed: false, savedOnly: true, critique: text });
                     },
+                });
+            }
+            buttons.push({
+                label: '按此意见开始重写',
+                className: 'rw-btn-primary',
+                onClick: () => {
+                    const text = q('rw_confirm_critique_ta')?.value ?? critique;
+                    finish({ confirmed: true, critique: text });
                 },
-            ]);
+            });
+            openDialog('独立审稿意见确认（阶段 1 → 阶段 2）', body, buttons);
         });
+    }
+
+    function openSavedCritiqueDialog(reply = null, saved = null) {
+        const v = getView();
+        const targetReply = reply || v.reply;
+        const entry = saved || v.savedCritique;
+        if (!targetReply || !entry) {
+            globalThis.toastr?.info('当前回复暂无已保存的独立审稿意见。');
+            return;
+        }
+        const failPill = entry.stage2Failed
+            ? `<span class="rw-pill rw-pill-danger">上次阶段 2 未完成：${escapeHtml(entry.lastError || '请求失败')}</span>`
+            : '<span class="rw-pill rw-pill-ok">已暂存，可直接跳过第一轮审稿</span>';
+        const body = `
+          <div class="rw-row">
+            ${failPill}
+            <span class="rw-pill rw-pill-info">审稿模型：${escapeHtml(entry.criticModel || '独立审稿')}</span>
+            ${entry.savedAt ? `<span class="rw-pill">保存于 ${escapeHtml(formatTimeShort(entry.savedAt))}</span>` : ''}
+          </div>
+          <div class="rw-card-desc">你可以直接编辑下方已保存的审稿意见；点击「直接执行阶段 2 重写」将跳过独立审稿模型，直接用这份意见调用重写模型。</div>
+          <textarea id="rw_saved_critique_ta" class="rw-textarea" rows="13">${escapeHtml(entry.critique || '')}</textarea>
+          <details class="rw-details">
+            <summary><span>展开对照当前待重写稿件</span><span class="rw-pill">${String(targetReply.text || '').length} 字</span></summary>
+            <div class="rw-details-body"><pre class="rw-pre">${escapeHtml(targetReply.text || '')}</pre></div>
+          </details>`;
+        openDialog(`已保存的独立审稿意见（楼层 #${targetReply.index} · 第 ${(targetReply.swipeId ?? 0) + 1} 版）`, body, [
+            {
+                label: '清除已存审稿',
+                className: 'rw-btn-danger',
+                onClick: () => {
+                    onClearSavedCritique?.(targetReply);
+                    closeDialog();
+                    globalThis.toastr?.info('已清除本稿暂存的审稿意见。');
+                },
+            },
+            {
+                label: '关闭',
+                isCancel: true,
+                onClick: () => closeDialog(),
+            },
+            {
+                label: '仅保存修改',
+                onClick: () => {
+                    const edited = (q('rw_saved_critique_ta')?.value || '').trim();
+                    if (!edited) {
+                        globalThis.toastr?.warning('审稿意见不能为空。');
+                        return;
+                    }
+                    onSaveCritiqueEdit?.(targetReply, edited);
+                    closeDialog();
+                    globalThis.toastr?.success('已更新暂存的审稿意见。');
+                },
+            },
+            {
+                label: '直接执行阶段 2 重写',
+                className: 'rw-btn-primary',
+                onClick: () => {
+                    const edited = (q('rw_saved_critique_ta')?.value || '').trim();
+                    if (!edited) {
+                        globalThis.toastr?.warning('审稿意见不能为空。');
+                        return;
+                    }
+                    closeDialog();
+                    closeWorkbench();
+                    void onReuseCritiqueRewrite?.(targetReply, edited);
+                },
+            },
+        ]);
     }
 
     // ========== TAB 1: OVERVIEW ==========
@@ -1019,6 +1122,35 @@ export function createWorkbenchUI({
                 `<span class="rw-pill ${eco.acu ? 'rw-pill-ok' : ''}">数据库：${eco.acu ? '已连接' : '未检测到'}</span>`,
             ];
             compatBox.innerHTML = tags.join('');
+        }
+
+        const savedCard = q('rw_ov_saved_critique_card');
+        if (savedCard) {
+            const sc = isDual ? v.savedCritique : null;
+            if (sc) {
+                savedCard.style.display = '';
+                const pillsEl = q('rw_ov_saved_critique_pills');
+                if (pillsEl) {
+                    pillsEl.innerHTML = [
+                        sc.stage2Failed
+                            ? `<span class="rw-pill rw-pill-danger">阶段 2 上次失败：${escapeHtml(sc.lastError || '可重试')}</span>`
+                            : '<span class="rw-pill rw-pill-ok">可跳过阶段 1 直接重写</span>',
+                        sc.criticModel ? `<span class="rw-pill rw-pill-info">${escapeHtml(sc.criticModel)}</span>` : '',
+                        sc.savedAt ? `<span class="rw-pill">${escapeHtml(formatTimeShort(sc.savedAt))}</span>` : '',
+                    ].filter(Boolean).join('');
+                }
+                const reuseBtn = q('rw_ov_reuse_btn');
+                if (reuseBtn) {
+                    reuseBtn.disabled = v.busy || v.waiting || !v.canRewrite;
+                    reuseBtn.textContent = sc.stage2Failed ? '复用审稿 · 直接重试阶段 2 重写' : '跳过审稿 · 直接执行阶段 2 重写';
+                }
+                const charsEl = q('rw_ov_saved_critique_chars');
+                if (charsEl) charsEl.textContent = `${(sc.critique || '').length} 字`;
+                const prevEl = q('rw_ov_saved_critique_preview');
+                if (prevEl) prevEl.textContent = sc.critique || '';
+            } else {
+                savedCard.style.display = 'none';
+            }
         }
 
         const composed = composedFeedback(cfg, undefined, cfg.pipelineMode);
@@ -1080,6 +1212,7 @@ export function createWorkbenchUI({
         setVal('rw_critic_common_max', c.maxTokens ?? 8192);
         setVal('rw_critic_common_timeout', c.timeoutSec ?? 120);
         setVal('rw_critic_draft_delivery', c.draftDelivery || 'in_chat');
+        setChk('rw_critic_cache', c.cacheCritique !== false);
         setChk('rw_critic_review_confirm', c.reviewBeforeRewrite);
         setChk('rw_critic_inc_card', c.includeCharCard !== false);
         setChk('rw_critic_inc_world', c.includeWorldInfo !== false);
@@ -1866,6 +1999,15 @@ export function createWorkbenchUI({
         on('rw_ov_goto_diff_btn', 'click', () => switchTab('diff'));
         on('rw_ov_goto_lab_btn', 'click', () => switchTab('promptlab'));
         on('rw_ov_goto_lib_btn', 'click', () => switchTab('library'));
+        on('rw_ov_reuse_btn', 'click', () => {
+            closeWorkbench();
+            void onReuseCritiqueRewrite?.();
+        });
+        on('rw_ov_edit_critique_btn', 'click', () => openSavedCritiqueDialog());
+        on('rw_ov_clear_critique_btn', 'click', () => {
+            onClearSavedCritique?.();
+            globalThis.toastr?.info('已清除当前暂存的审稿意见。');
+        });
 
         // Mode cards
         for (const id of ['rw_mode_unified', 'rw_mode_dual']) {
@@ -1962,6 +2104,7 @@ export function createWorkbenchUI({
             }
         });
         on('rw_critic_draft_delivery', 'change', e => { getSettings().critic.draftDelivery = e.target.value; saveSettings(); });
+        on('rw_critic_cache', 'change', e => { getSettings().critic.cacheCritique = e.target.checked; saveSettings(); });
         on('rw_critic_review_confirm', 'change', e => { getSettings().critic.reviewBeforeRewrite = e.target.checked; saveSettings(); });
         on('rw_critic_inc_card', 'change', e => { getSettings().critic.includeCharCard = e.target.checked; saveSettings(); });
         on('rw_critic_inc_world', 'change', e => { getSettings().critic.includeWorldInfo = e.target.checked; saveSettings(); });
@@ -2482,7 +2625,9 @@ export function createWorkbenchUI({
         root.className = 'auto-rewrite-footer';
         root.innerHTML = `
           <div class="auto-rewrite-bar-row">
+            <button type="button" class="auto-rewrite-btn is-reuse" data-reuse-rewrite hidden title="跳过阶段 1 独立审稿，直接复用已保存的审稿意见执行阶段 2 重写"><i class="fa-solid fa-bolt"></i><span>复用审稿重写</span></button>
             <button type="button" class="auto-rewrite-btn is-primary" data-rewrite><i class="fa-solid fa-pen-nib"></i><span>重写正文</span></button>
+            <button type="button" class="auto-rewrite-btn" data-view-critique hidden title="查看、编辑或清除本楼已保存的独立审稿意见"><i class="fa-solid fa-file-lines"></i><span>审稿单</span></button>
             <button type="button" class="auto-rewrite-btn" data-quick-toggle title="临时输入本轮即时修改意见"><i class="fa-solid fa-comment-dots"></i><span>即时意见</span><span class="auto-rewrite-quick-dot" data-quick-dot hidden></span></button>
             <button type="button" class="auto-rewrite-btn" data-jump hidden><i class="fa-solid fa-clock-rotate-left"></i><span>查看原稿</span></button>
             <button type="button" class="auto-rewrite-btn" data-diff hidden title="打开多版本逐字对比与 AI 审析"><i class="fa-solid fa-code-compare"></i><span>对比</span></button>
@@ -2507,6 +2652,8 @@ export function createWorkbenchUI({
             quickInput.style.height = `${Math.min(quickInput.scrollHeight + 2, 96)}px`;
         };
 
+        root.querySelector('[data-reuse-rewrite]').addEventListener('click', () => void onReuseCritiqueRewrite?.(shown?.reply));
+        root.querySelector('[data-view-critique]').addEventListener('click', () => openSavedCritiqueDialog(shown?.reply, shown?.savedCritique));
         root.querySelector('[data-rewrite]').addEventListener('click', () => onRewrite(shown?.reply));
         root.querySelector('[data-quick-toggle]').addEventListener('click', () => {
             const nextOpen = !shown?.quick?.open;
@@ -2747,15 +2894,29 @@ export function createWorkbenchUI({
             requestAnimationFrame(() => ensureBarVisible(true));
         }
 
-        const btn = bar.querySelector('[data-rewrite]');
-        btn.hidden = v.busy;
-        btn.disabled = v.busy || v.waiting || !v.canRewrite;
-        btn.querySelector('span').textContent = v.link ? '再写一版' : '重写正文';
-
         const modeBadge = bar.querySelector('[data-mode-badge]');
         const isDual = v.pipelineMode === 'dual';
         modeBadge.textContent = isDual ? '双模型审校' : '一体化';
         modeBadge.classList.toggle('is-dual', isDual);
+
+        const hasSavedCritique = isDual && !v.busy && Boolean(v.savedCritique);
+        const reuseBtn = bar.querySelector('[data-reuse-rewrite]');
+        reuseBtn.hidden = !hasSavedCritique;
+        reuseBtn.disabled = v.busy || v.waiting || !v.canRewrite;
+        reuseBtn.querySelector('span').textContent = v.savedCritique?.stage2Failed ? '复用审稿重试' : '复用审稿重写';
+
+        const viewCritiqueBtn = bar.querySelector('[data-view-critique]');
+        viewCritiqueBtn.hidden = !hasSavedCritique;
+        viewCritiqueBtn.classList.toggle('is-active', Boolean(v.savedCritique?.stage2Failed));
+
+        const btn = bar.querySelector('[data-rewrite]');
+        btn.hidden = v.busy;
+        btn.disabled = v.busy || v.waiting || !v.canRewrite;
+        btn.classList.toggle('is-primary', !hasSavedCritique);
+        btn.title = hasSavedCritique ? '忽略已存审稿单，重新调用独立审稿模型并重写' : '';
+        btn.querySelector('span').textContent = hasSavedCritique
+            ? '重新审稿'
+            : (v.link ? '再写一版' : '重写正文');
 
         const diffBtn = bar.querySelector('[data-diff]');
         diffBtn.hidden = v.busy || !v.hasMultipleVersions;
