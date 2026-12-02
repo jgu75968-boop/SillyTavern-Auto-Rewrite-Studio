@@ -26,6 +26,10 @@ import {
     rollbackDeferredMvuSeed,
     triggerMvuExtraAnalysis,
 } from './src/mvu-defer.js';
+import {
+    inspectDatabaseUpdateStatus,
+    triggerDatabaseUpdate,
+} from './src/database-defer.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
     DEFAULT_FEEDBACK,
@@ -118,6 +122,10 @@ export function normalizeSettings(raw) {
     }
     if (typeof target.deferMvuExtraAnalysis !== 'boolean') {
         target.deferMvuExtraAnalysis = false;
+        changed = true;
+    }
+    if (typeof target.deferDatabaseUpdate !== 'boolean') {
+        target.deferDatabaseUpdate = false;
         changed = true;
     }
 
@@ -943,7 +951,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
                 ? (job.reusedCritique ? '已复用保存的审稿意见完成重写，可在工作台查看字级对比' : '双模型审校重写已完成，可在工作台查看字级对比')
                 : '重写已完成，原稿已保存为上一版'));
         if (job.mvuDeferred && !job.stopRequested && !job.cancelled) {
-            setStatus('重写已完成，正在触发 MVU 额外模型解析…');
+            setStatus(cfg.deferDatabaseUpdate ? '重写已完成，正在触发 MVU 额外模型解析与数据库更新…' : '重写已完成，正在触发 MVU 额外模型解析…');
             setTimeout(() => {
                 if (!installed || chatKey() !== job.key) return;
                 void triggerMvuExtraAnalysis(getContext()).then(res => {
@@ -958,6 +966,19 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             globalThis.toastr?.info(job.stopRequested
                 ? '重写稿已保留；变量尚未解析完成，暂沿用本轮初始状态，请在正文完整后重新解析变量。'
                 : '重写稿已保留；未收到新的 MVU 变量快照，已暂沿用本轮初始变量，如需更新请手动重新解析变量。');
+        }
+        if (cfg.deferDatabaseUpdate && !job.stopRequested && !job.cancelled) {
+            if (!job.mvuDeferred) setStatus('重写已完成，正在触发数据库增量更新…');
+            setTimeout(() => {
+                if (!installed || chatKey() !== job.key) return;
+                void triggerDatabaseUpdate().then(res => {
+                    if (!res.triggered) {
+                        globalThis.toastr?.info(`重写稿已保留；未能自动触发数据库更新（${res.reason}）。`, '墨韵审校');
+                    }
+                }).catch(err => {
+                    console.warn('[Auto Rewrite] Deferred database update failed:', err);
+                });
+            }, job.mvuDeferred ? 450 : 200);
         }
     } catch (error) {
         job.timing.finishedAt ??= Date.now();
@@ -1088,6 +1109,7 @@ export function enable() {
         saveSettings,
         getView: view,
         getMvuExtraStatus: () => inspectMvuExtraStatus(getContext()),
+        getDatabaseUpdateStatus: () => inspectDatabaseUpdateStatus(),
         getMultiVersionFloors,
         getRevisionHistory,
         savePromptSnapshot,

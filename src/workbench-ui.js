@@ -399,17 +399,32 @@ function renderWorkbenchMarkup() {
               <div class="rw-card-desc" id="rw_rewriter_route_hint"></div>
             </div>
 
-            <!-- MVU 额外模型解析延迟联动 -->
+            <!-- 重写后置联动：MVU 额外模型解析 & 数据库自动更新 -->
             <div class="rw-card">
               <div class="rw-card-head">
                 <div>
-                  <div class="rw-card-title">MVU 额外模型解析联动（省一半额外模型调用）</div>
-                  <div class="rw-card-desc">仅面向 MVU 使用「额外模型解析」的用户；使用「随AI输出」无需开启。</div>
+                  <div class="rw-card-title">重写后置联动（初稿跳过 · 重写完再触发）</div>
+                  <div class="rw-card-desc">避免 MVU 额外模型解析或数据库插件在初版正文和重写正文上各跑一次；按需开启，未启用相关插件时自动待机。</div>
                 </div>
-                <span class="rw-pill" id="rw_defer_mvu_status_pill">未开启</span>
               </div>
-              ${makeSwitchRow('rw_defer_mvu_extra', '延迟 MVU 额外模型解析（初稿跳过，重写完成后再解析）', '配合在 MVU 设置中关闭「启用自动请求」：正文 1 不白跑额外模型，待重写正文 2 落楼后自动触发一次「重试额外模型解析」')}
-              <div class="rw-card-desc" id="rw_defer_mvu_status_desc"></div>
+
+              <div class="rw-field">
+                <div class="rw-row-between">
+                  <label>MVU 额外模型解析联动</label>
+                  <span class="rw-pill" id="rw_defer_mvu_status_pill">未开启</span>
+                </div>
+                ${makeSwitchRow('rw_defer_mvu_extra', '延迟 MVU 额外模型解析（初稿跳过，重写完成后再解析）', '配合在 MVU 设置中关闭「启用自动请求」：正文 1 不白跑额外模型，待重写正文 2 落楼后自动触发一次「重试额外模型解析」')}
+                <div class="rw-card-desc" id="rw_defer_mvu_status_desc"></div>
+              </div>
+
+              <div class="rw-field" style="padding-top:10px; border-top:1px solid var(--rw-line);">
+                <div class="rw-row-between">
+                  <label>数据库插件自动更新联动（AutoCardUpdaterAPI）</label>
+                  <span class="rw-pill" id="rw_defer_db_status_pill">未开启</span>
+                </div>
+                ${makeSwitchRow('rw_defer_db_update', '重写完成后自动触发数据库更新（初版 → 重写 → 数据库填表）', '配合在数据库设置中关闭「自动更新」：初稿落地不重复填表，重写正文落楼后自动静默调用 AutoCardUpdaterAPI.triggerUpdate()')}
+                <div class="rw-card-desc" id="rw_defer_db_status_desc"></div>
+              </div>
             </div>
 
             <!-- AI 对比与提示词优化模型 -->
@@ -800,6 +815,7 @@ export function createWorkbenchUI({
     saveSettings,
     getView,
     getMvuExtraStatus,
+    getDatabaseUpdateStatus,
     getMultiVersionFloors,
     getRevisionHistory,
     savePromptSnapshot,
@@ -1317,6 +1333,38 @@ export function createWorkbenchUI({
                 mvuPill.className = 'rw-pill rw-pill-info';
                 mvuPill.textContent = st.state === 'inline_mode' ? '自动待机（随正文模式）' : '自动待机';
                 mvuDesc.textContent = st.message;
+            }
+        }
+
+        // Deferred database update card
+        const deferDbOn = Boolean(cfg.deferDatabaseUpdate);
+        setChk('rw_defer_db_update', deferDbOn);
+        const dbPill = q('rw_defer_db_status_pill');
+        const dbDesc = q('rw_defer_db_status_desc');
+        if (dbPill && dbDesc) {
+            const dst = getDatabaseUpdateStatus?.() || { state: 'no_db', message: '未检测到数据库插件（AutoCardUpdaterAPI）' };
+            if (!deferDbOn) {
+                dbPill.className = 'rw-pill';
+                dbPill.textContent = dst.hasTriggerApi ? '未开启（已检测到数据库）' : '未开启';
+                dbDesc.textContent = dst.hasTriggerApi
+                    ? '检测到数据库插件：如需「初版跳过 → 重写完自动填表」，请打开上方开关并在数据库面板关闭「自动更新」。'
+                    : '未安装或未启用数据库插件时保持关闭即可。';
+            } else if (dst.state === 'ready') {
+                dbPill.className = 'rw-pill rw-pill-ok';
+                dbPill.textContent = '已就绪 · 重写后自动填表';
+                dbDesc.textContent = dst.message;
+            } else if (dst.state === 'need_disable_auto') {
+                dbPill.className = 'rw-pill rw-pill-danger';
+                dbPill.textContent = '待关闭数据库「自动更新」';
+                dbDesc.textContent = dst.message;
+            } else if (dst.state === 'ready_remind') {
+                dbPill.className = 'rw-pill rw-pill-ok';
+                dbPill.textContent = '已连接 · 请确认已关自动更新';
+                dbDesc.textContent = dst.message;
+            } else {
+                dbPill.className = 'rw-pill rw-pill-info';
+                dbPill.textContent = '自动待机';
+                dbDesc.textContent = dst.message;
             }
         }
 
@@ -2281,6 +2329,11 @@ export function createWorkbenchUI({
         });
         on('rw_defer_mvu_extra', 'change', e => {
             getSettings().deferMvuExtraAnalysis = e.target.checked;
+            saveSettings();
+            renderModelsTab();
+        });
+        on('rw_defer_db_update', 'change', e => {
+            getSettings().deferDatabaseUpdate = e.target.checked;
             saveSettings();
             renderModelsTab();
         });

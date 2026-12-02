@@ -36,6 +36,10 @@ const {
     rollbackDeferredMvuSeed,
     triggerMvuExtraAnalysis,
 } = await import('../src/mvu-defer.js');
+const {
+    inspectDatabaseUpdateStatus,
+    triggerDatabaseUpdate,
+} = await import('../src/database-defer.js');
 const { compareSemver } = await import('../src/updater.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
 const {
@@ -177,6 +181,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/critic-cache.js',
         'src/stream-guard.js',
         'src/mvu-defer.js',
+        'src/database-defer.js',
         'src/diff-engine.js',
         'src/ai-analyzer.js',
         'src/builtin-prompts.js',
@@ -614,6 +619,46 @@ await (async () => {
     assert.deepEqual(emitted, ['mvu-script-1_222']);
 
     console.log('  [PASS] mvu-defer inspects states, seeds baseline, rolls back cleanly, and emits official MVU retry event');
+    passed++;
+})();
+
+console.log('\n14) Deferred Database (AutoCardUpdaterAPI) Update Workflow Tests');
+await (async () => {
+    const makeStore = obj => {
+        const entries = Object.entries(obj);
+        return {
+            length: entries.length,
+            key: i => entries[i]?.[0] ?? null,
+            getItem: k => (Object.prototype.hasOwnProperty.call(obj, k) ? obj[k] : null),
+        };
+    };
+
+    // 1. No DB installed
+    assert.equal(inspectDatabaseUpdateStatus({ api: null, storage: makeStore({}) }).state, 'no_db');
+
+    // 2. DB installed, autoUpdateEnabled still true -> warns user
+    let called = 0;
+    const mockApi = { triggerUpdate: async () => { called++; return true; } };
+    const stWarn = inspectDatabaseUpdateStatus({
+        api: mockApi,
+        storage: makeStore({ 'acu_profile_v1_default': JSON.stringify({ autoUpdateEnabled: true }) }),
+    });
+    assert.equal(stWarn.state, 'need_disable_auto');
+
+    // 3. DB installed, autoUpdateEnabled false -> ready!
+    const stReady = inspectDatabaseUpdateStatus({
+        api: mockApi,
+        storage: makeStore({ 'acu_profile_v1_default': JSON.stringify({ autoUpdateEnabled: false }) }),
+    });
+    assert.equal(stReady.state, 'ready');
+
+    // 4. Trigger calls AutoCardUpdaterAPI.triggerUpdate() cleanly
+    const res = await triggerDatabaseUpdate({ api: mockApi });
+    assert.equal(res.triggered, true);
+    assert.equal(res.result, true);
+    assert.equal(called, 1);
+
+    console.log('  [PASS] database-defer detects autoUpdateEnabled state and triggers AutoCardUpdaterAPI.triggerUpdate()');
     passed++;
 })();
 
