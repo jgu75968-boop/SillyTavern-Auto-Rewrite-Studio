@@ -856,9 +856,35 @@ export function createWorkbenchUI({
 
     // Library editor state
     let selectedLibId = '';
+    let lastRenderedLibId = '';
     let libScopeFilter = null; // null => auto-follow current pipelineMode
 
     const q = id => shadowRoot?.getElementById(id) ?? null;
+
+    function isFocusedEditable(el) {
+        if (!el) return false;
+        const isText = el instanceof HTMLTextAreaElement
+            || (el instanceof HTMLInputElement && !['checkbox', 'radio', 'button', 'submit', 'file'].includes(el.type));
+        return isText && (shadowRoot?.activeElement === el || document.activeElement === el);
+    }
+
+    function setInputValueSafe(id, val, { force = false } = {}) {
+        const el = q(id);
+        if (!el) return;
+        if (!force && isFocusedEditable(el)) return;
+        const next = String(val ?? '');
+        if (el.value !== next) el.value = next;
+    }
+
+    function setSelectOptionsIfChanged(selectEl, html, value) {
+        if (!selectEl) return;
+        if (selectEl.dataset.optSig !== html) {
+            selectEl.innerHTML = html;
+            selectEl.dataset.optSig = html;
+        }
+        const next = String(value ?? '');
+        if (selectEl.value !== next) selectEl.value = next;
+    }
 
     function applyTheme(themeId) {
         const theme = THEMES.find(t => t.id === themeId) || THEMES[0];
@@ -1180,9 +1206,17 @@ export function createWorkbenchUI({
     function populateAuxProfileSelect(selectEl, currentId) {
         if (!selectEl) return;
         const profiles = listAuxConnectionProfiles();
-        selectEl.innerHTML = `<option value="">-- 请选择酒馆连接配置 --</option>`
+        const html = `<option value="">-- 请选择酒馆连接配置 --</option>`
             + profiles.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}${p.model ? ` (${escapeHtml(p.model)})` : ''}</option>`).join('');
-        selectEl.value = currentId || '';
+        setSelectOptionsIfChanged(selectEl, html, currentId || '');
+    }
+
+    function updateRewriterRouteHint(route = getRouting()) {
+        const rwHint = q('rw_rewriter_route_hint');
+        if (!rwHint) return;
+        rwHint.textContent = route.error
+            ? `注意：${route.error}`
+            : `当前重写解析目标：${route.label} · ${route.model || '默认模型'}（主对话 API：${route.mainSource || '未知'} / ${route.mainModel || '默认'}）`;
     }
 
     function renderModelsTab() {
@@ -1202,7 +1236,7 @@ export function createWorkbenchUI({
         if (cProfileWrap) cProfileWrap.style.display = c.apiMode === 'connection_profile' ? '' : 'none';
         if (cCustomWrap) cCustomWrap.style.display = c.apiMode === 'custom_openai' ? 'flex' : 'none';
 
-        const setVal = (id, val) => { const el = q(id); if (el && el.value !== String(val ?? '')) el.value = String(val ?? ''); };
+        const setVal = (id, val) => setInputValueSafe(id, val);
         const setChk = (id, val) => { const el = q(id); if (el) el.checked = Boolean(val); };
 
         setVal('rw_critic_url', c.customApi?.url || '');
@@ -1229,21 +1263,20 @@ export function createWorkbenchUI({
         const route = getRouting();
         const rwProf = q('rw_rewriter_profile');
         if (rwProf) {
-            rwProf.innerHTML = `<option value="">沿用当前主对话 API</option>`
+            const profHtml = `<option value="">沿用当前主对话 API</option>`
                 + (route.profiles || []).map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.api)})</option>`).join('');
-            rwProf.value = cfg.profileId || '';
+            setSelectOptionsIfChanged(rwProf, profHtml, cfg.profileId || '');
         }
         setVal('rw_rewriter_model', cfg.model || '');
         const rwList = q('rw_rewriter_model_list');
         if (rwList) {
-            rwList.innerHTML = (route.models || []).map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join('');
+            const listHtml = (route.models || []).map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join('');
+            if (rwList.dataset.optSig !== listHtml) {
+                rwList.innerHTML = listHtml;
+                rwList.dataset.optSig = listHtml;
+            }
         }
-        const rwHint = q('rw_rewriter_route_hint');
-        if (rwHint) {
-            rwHint.textContent = route.error
-                ? `注意：${route.error}`
-                : `当前重写解析目标：${route.label} · ${route.model || '默认模型'}（主对话 API：${route.mainSource || '未知'} / ${route.mainModel || '默认'}）`;
-        }
+        updateRewriterRouteHint(route);
 
         // Analyzer config
         const a = cfg.analyzer;
@@ -1762,7 +1795,9 @@ export function createWorkbenchUI({
             pill.className = `rw-pill ${m.active ? 'rw-pill-ok' : ''}`;
         }
 
-        const setV = (id, val) => { const el = q(id); if (el && el.value !== String(val ?? '')) el.value = String(val ?? ''); };
+        const switchedEntry = entry.id !== lastRenderedLibId;
+        lastRenderedLibId = entry.id;
+        const setV = (id, val) => setInputValueSafe(id, val, { force: switchedEntry });
         setV('rw_lib_name', entry.name);
         setV('rw_lib_order', entry.order);
         setV('rw_lib_scope', entry.scope || 'unified');
@@ -2174,9 +2209,15 @@ export function createWorkbenchUI({
             onRoute({ profileId: e.target.value });
             renderModelsTab();
         });
-        on('rw_rewriter_model', 'change', e => {
+        on('rw_rewriter_model', 'input', e => {
             onRoute({ model: e.target.value.trim() });
-            renderModelsTab();
+            updateRewriterRouteHint();
+        });
+        on('rw_rewriter_model', 'change', e => {
+            const trimmed = e.target.value.trim();
+            if (e.target.value !== trimmed) e.target.value = trimmed;
+            onRoute({ model: trimmed });
+            updateRewriterRouteHint();
         });
         on('rw_rewriter_refresh_btn', 'click', async e => {
             const btn = e.currentTarget;
@@ -2948,7 +2989,7 @@ export function createWorkbenchUI({
         const quickBox = bar.querySelector('[data-quick-box]');
         quickBox.hidden = !quickOpen;
         const quickInput = bar.querySelector('[data-quick-input]');
-        if (quickInput.value !== quick.text) quickInput.value = quick.text;
+        if (quickInput.value !== quick.text && document.activeElement !== quickInput) quickInput.value = quick.text;
         quickInput.disabled = v.busy;
         const quickModeBtn = bar.querySelector('[data-quick-mode]');
         const isReplace = quick.mode === 'replace';
