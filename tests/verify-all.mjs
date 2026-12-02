@@ -509,4 +509,50 @@ test('stream-guard unblocks zombie isStopped / aborted / stuck-finished streams 
     assert.equal(guard.classify(fresh, { isSendPress: true, now: 30000 }), '正在生成回复');
 });
 
+console.log('\n12) External Memory Token Explosion & System-Slot Filter Tests');
+await (async () => {
+    // Simulate a brand-new chat with empty BaiBaiBook + huge ST internal worldinfo/outlet/story_string extensionPrompts
+    globalThis.STBaiBaiBook = {
+        getSnapshot: () => ({ state: {}, protagonist: {}, npcs: [], plans: [] }),
+        getHistory: () => ({ relativeText: '' }),
+    };
+    try {
+        const hugeBlob = '大世界书重复与状态栏代码。'.repeat(5000);
+        const mockCtx = {
+            name1: '主角',
+            name2: '角色',
+            characterId: 0,
+            characters: [{ name: '角色', description: '简介' }],
+            chat: [
+                { is_user: true, name: '主角', mes: '开局你好' },
+                { is_user: false, name: '角色', mes: '初稿正文' },
+            ],
+            getWorldInfoPrompt: async () => ({ worldInfoBefore: '【世界书】正常设定条目。' }),
+            extensionPrompts: {
+                'customDepthWI_0_0': { value: hugeBlob, position: 1 },
+                'customDepthWI-1-0': { value: hugeBlob, position: 1 },
+                'customWIOutlet_panel': { value: `<style>.x{color:red}</style>${hugeBlob}`, position: -1 },
+                '__STORY_STRING__': { value: hugeBlob, position: 1 },
+                '4_vectors_data_bank': { value: hugeBlob, position: 1 },
+                'baibai_book_time_tag': { value: '请输出 <bbs_start> 时间标签指令', position: 1 },
+                'baibai_book_memory_state': { value: '重复的柏宝书状态槽', position: 1 },
+                'disabled_huge_plugin': { value: hugeBlob, position: -1 },
+                'real_third_party_mem': { value: '<style>body{}</style><svg><path/></svg>真实第三方记忆条目。', position: 1 },
+            },
+        };
+        const res = await gatherCriticContext(mockCtx, { targetIndex: 1, contextTurns: 4, maxInputChars: 0 });
+        assert.ok(!res.externalMemory.includes('大世界书重复与状态栏代码'), 'Must NOT sweep customDepthWI/customWIOutlet/__STORY_STRING__/4_vectors_data_bank/NONE slots');
+        assert.ok(!res.externalMemory.includes('时间标签指令'), 'Must NOT leak baibai_book_time_tag');
+        assert.ok(!res.externalMemory.includes('重复的柏宝书状态槽'), 'Must NOT leak baibai_book_memory_state when STBaiBaiBook API is active');
+        assert.ok(res.externalMemory.includes('真实第三方记忆条目。'), 'Legitimate third-party memory slot must remain');
+        assert.ok(!res.externalMemory.includes('<style>') && !res.externalMemory.includes('<svg>'), 'Frontend noise must be stripped from extension slots');
+        assert.ok(res.memoryBreakdown.some(x => x.label === '扩展槽:real_third_party_mem'));
+        assert.ok(res.skippedExtSlots.length >= 6);
+        console.log('  [PASS] external memory excludes ST internal WI/outlet/story_string/NONE slots & strips frontend noise');
+        passed++;
+    } finally {
+        delete globalThis.STBaiBaiBook;
+    }
+})();
+
 console.log(`\nAll ${passed} tests passed!`);

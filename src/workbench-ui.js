@@ -2131,6 +2131,24 @@ export function createWorkbenchUI({
                 const rows = info.slots.map(s =>
                     `<div class="rw-row-between" style="padding:6px 0; border-bottom:1px solid var(--rw-line);"><span>${escapeHtml(s.label)}</span><span class="rw-ver-tag">${s.chars.toLocaleString()} 字</span></div>`,
                 ).join('');
+                const memBreakdownHtml = (info.memoryBreakdown?.length || info.skippedExtSlots?.length)
+                    ? `<details class="rw-details" style="margin-top:8px;">
+                        <summary>
+                          <span>查看「外部记忆」来源明细${info.skippedExtSlots?.length ? `（已自动过滤 ${info.skippedExtSlots.length} 个系统/重复/前端噪声槽）` : ''}</span>
+                          <span class="rw-pill">${(info.memoryBreakdown?.length || 0)} 项注入</span>
+                        </summary>
+                        <div class="rw-details-body">
+                          ${info.memoryBreakdown?.length
+                            ? info.memoryBreakdown.map(m =>
+                                `<div class="rw-row-between" style="padding:4px 0; border-bottom:1px solid var(--rw-line);"><span>${escapeHtml(m.label)}</span><span class="rw-ver-tag">${m.chars.toLocaleString()} 字</span></div>`,
+                              ).join('')
+                            : '<div class="rw-card-desc">当前无外部记忆子项注入。</div>'}
+                          ${info.skippedExtSlots?.length
+                            ? `<div class="rw-card-desc" style="margin-top:6px;">已自动跳过不注入：${info.skippedExtSlots.map(x => `${escapeHtml(x.key)}（${escapeHtml(x.reason)} · ${x.chars.toLocaleString()}字）`).join('；')}</div>`
+                            : ''}
+                        </div>
+                      </details>`
+                    : '';
                 const statusBadge = info.maxInputChars === 0
                     ? '<span class="rw-pill rw-pill-ok">当前模式：不截断全文直发</span>'
                     : (info.truncated
@@ -2139,7 +2157,7 @@ export function createWorkbenchUI({
                 openDialog(
                     '独立审稿模型 · 实际输入体量体检',
                     `<div class="rw-row">${statusBadge}<span class="rw-pill">合计约 ${info.totalChars.toLocaleString()} 字（估算 ~${info.estTokens.toLocaleString()} Tokens）</span></div>`
-                    + `<div style="margin-top:6px;">${rows}</div>`,
+                    + `<div style="margin-top:6px;">${rows}</div>${memBreakdownHtml}`,
                     [{ label: '关闭', className: 'rw-btn-primary', isCancel: true, onClick: () => closeDialog() }],
                 );
             } catch (err) {

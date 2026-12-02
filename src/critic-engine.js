@@ -29,9 +29,36 @@ export const DEFAULT_DUAL_HANDOFF_TEMPLATE = `上一轮初稿（见上方最后�
 2. 只认此前正式确立的剧情事实、世界书、外部记忆与角色设定，不受初稿临时编造的不合理细节绑架。
 3. 直接输出完整的新正文（如有 MVU / 状态更新块格式要求请照常在末尾输出），不要在正文中复述审稿意见、不要输出分析计划或额外说明。`;
 
-const BAIBAI_KEYS = new Set(['baibai_book_vector_recall', 'baibai_book_memory_history', 'baibai_book_memory_state', 'baibai_book_time_tag']);
+const BAIBAI_KEYS = new Set([
+    'baibai_book_memory',
+    'baibai_book_vector_recall',
+    'baibai_book_memory_history',
+    'baibai_book_memory_state',
+    'baibai_book_time_tag',
+]);
 const QQJ_KEYS = new Set(['qqj_v3_recalled_context', 'qqj_v3_prequel_context', 'myknots_story_clock']);
-const SKIP_EXT_KEYS = new Set(['1_persona', '2_floating_prompt', '3_vectors', 'QUIET_PROMPT', 'STORY_STRING']);
+const SKIP_EXT_KEYS = new Set([
+    '1_persona',
+    '2_floating_prompt',
+    '3_vectors',
+    '4_vectors_data_bank',
+    'QUIET_PROMPT',
+    'STORY_STRING',
+    '__STORY_STRING__',
+    'PERSONA_DESCRIPTION',
+    'TEMP_USER_MESSAGE',
+    'baibai_book_time_tag',
+    'baibai_book_memory',
+    'myknots_story_clock',
+]);
+const SKIP_EXT_PREFIXES = [
+    'auto_rewrite_',
+    'DEPTH_PROMPT',
+    'CUSTOM_WI_',
+    'customDepthWI',
+    'customWIOutlet',
+    'xb_tavern_',
+];
 
 function clipText(text, maxChars) {
     const str = String(text ?? '').trim();
@@ -43,10 +70,14 @@ function oneLine(str) {
     return String(str ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim();
 }
 
-function stripFrontendNoise(text) {
+export function stripFrontendNoise(text) {
     return String(text ?? '')
+        .replace(/<!--[\s\S]*?-->/g, '')
         .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
         .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+        .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, '')
+        .replace(/<!doctype\s+html[\s\S]*?<\/html>/gi, m => (m.length > 600 ? '' : m))
+        .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{64,}/g, '[image-base64]')
         .replace(/<div\b[^>]*>[\s\S]*?<\/div>/gi, m => (m.length > 500 ? '' : m))
         .trim();
 }
@@ -188,14 +219,24 @@ function formatDatabaseTablesCompact(tableJson, maxChars = 0) {
     return maxChars > 0 ? clipText(full, maxChars) : full;
 }
 
-async function collectExternalMemorySummary(ctx, targetIndex, maxChars = 0) {
+async function collectExternalMemorySummary(ctx, targetIndex, maxChars = 0, { worldInfo = '', charCard = '', mvuState = '' } = {}) {
     const sections = [];
+    const breakdown = [];
+    const skippedExtSlots = [];
     let excludeBaiBai = false;
     let excludeQqj = false;
+
+    const pushSection = (label, rawText) => {
+        const cleaned = stripFrontendNoise(rawText);
+        if (!cleaned) return;
+        sections.push(`[${label}]\n${cleaned}`);
+        breakdown.push({ label, chars: cleaned.length });
+    };
 
     const qqj = globalThis.qqj_v3_public_bridge_v1;
     try {
         if (qqj?.getStatus?.()?.status === 'ready') {
+            excludeQqj = true;
             let recallText = '';
             let prequelText = '';
             if (typeof qqj.getPromptSnapshot === 'function') {
@@ -207,54 +248,82 @@ async function collectExternalMemorySummary(ctx, targetIndex, maxChars = 0) {
             }
             if (!prequelText) prequelText = String(ctx?.extensionPrompts?.qqj_v3_prequel_context?.value || '').trim();
             if (!recallText) recallText = String(ctx?.extensionPrompts?.qqj_v3_recalled_context?.value || '').trim();
-            if (prequelText) sections.push(`[千千结·前情材料]\n${prequelText}`);
-            if (recallText) sections.push(`[千千结·本轮召回与人物状态]\n${recallText}`);
-            if (prequelText || recallText) excludeQqj = true;
+            if (prequelText) pushSection('千千结·前情材料', prequelText);
+            if (recallText) pushSection('千千结·本轮召回与人物状态', recallText);
         }
     } catch { /* ignore qqj error */ }
 
     const bbs = globalThis.STBaiBaiBook;
     try {
         if (bbs && typeof bbs.getSnapshot === 'function') {
-            const parts = [];
+            excludeBaiBai = true;
             if (typeof bbs.getHistory === 'function') {
                 const before = Number.isInteger(targetIndex) ? targetIndex : undefined;
                 const hist = before !== undefined ? bbs.getHistory({ before }) : bbs.getHistory();
                 const histText = String(hist?.relativeText || hist?.text || '').trim();
-                if (histText) parts.push(`[柏宝书·历史事件概览]\n${histText}`);
+                if (histText) pushSection('柏宝书·历史事件概览', histText);
             }
             const snapText = formatBaiBaiSnapshotCompact(bbs.getSnapshot(), ctx?.name1 || '主角');
-            if (snapText) parts.push(snapText);
-            const recall = String(ctx?.extensionPrompts?.baibai_book_vector_recall?.value || '').trim();
-            if (recall) parts.push(`[柏宝书·本轮向量召回]\n${recall}`);
-            if (parts.length) {
-                sections.push(parts.join('\n\n'));
-                excludeBaiBai = true;
+            if (snapText) {
+                sections.push(snapText);
+                breakdown.push({ label: '柏宝书·当前状态与人物快照', chars: snapText.length });
             }
+            const recall = String(ctx?.extensionPrompts?.baibai_book_vector_recall?.value || '').trim();
+            if (recall) pushSection('柏宝书·本轮向量召回', recall);
         }
     } catch { /* ignore baibai error */ }
 
     const acu = globalThis.AutoCardUpdaterAPI;
     try {
-        if (acu && typeof acu.exportTableAsJson === 'function') {
+        const wiHasAcuTables = typeof worldInfo === 'string' && worldInfo.includes('st-memory-enhancement插件保存的全部表格数据');
+        if (acu && typeof acu.exportTableAsJson === 'function' && !wiHasAcuTables) {
             const tbl = formatDatabaseTablesCompact(acu.exportTableAsJson(), 0);
-            if (tbl) sections.push(tbl);
+            if (tbl) {
+                sections.push(tbl);
+                breakdown.push({ label: '数据库·结构化表格', chars: tbl.length });
+            }
         }
     } catch { /* ignore database error */ }
 
     if (ctx?.extensionPrompts && typeof ctx.extensionPrompts === 'object') {
         for (const [key, entry] of Object.entries(ctx.extensionPrompts)) {
             if (!entry || typeof entry.value !== 'string' || !entry.value.trim()) continue;
-            if (key.startsWith('auto_rewrite_') || key.startsWith('DEPTH_PROMPT') || key.startsWith('CUSTOM_WI_')) continue;
-            if (SKIP_EXT_KEYS.has(key)) continue;
+            // Skip SillyTavern NONE-position (disabled / outlet-only) prompts that ST does not inject
+            if (entry.position === -1) {
+                skippedExtSlots.push({ key, chars: entry.value.length, reason: '未激活/出口槽' });
+                continue;
+            }
+            if (SKIP_EXT_KEYS.has(key) || SKIP_EXT_PREFIXES.some(prefix => key.startsWith(prefix))) {
+                skippedExtSlots.push({ key, chars: entry.value.length, reason: '系统/世界书内置槽' });
+                continue;
+            }
             if (excludeBaiBai && BAIBAI_KEYS.has(key)) continue;
             if (excludeQqj && QQJ_KEYS.has(key)) continue;
-            sections.push(`[扩展槽:${key}]\n${entry.value.trim()}`);
+
+            const cleaned = stripFrontendNoise(entry.value);
+            if (!cleaned) {
+                skippedExtSlots.push({ key, chars: entry.value.length, reason: '纯前端样式/脚本噪声' });
+                continue;
+            }
+            // Skip duplicate text already included in World Info / Char Card / MVU / earlier sections
+            if ((worldInfo && worldInfo.includes(cleaned))
+                || (charCard && charCard.includes(cleaned))
+                || (mvuState && mvuState.includes(cleaned))
+                || sections.some(s => s.includes(cleaned))) {
+                skippedExtSlots.push({ key, chars: cleaned.length, reason: '与已有上下文重复' });
+                continue;
+            }
+            sections.push(`[扩展槽:${key}]\n${cleaned}`);
+            breakdown.push({ label: `扩展槽:${key}`, chars: cleaned.length });
         }
     }
 
     const joined = sections.join('\n\n');
-    return maxChars > 0 ? clipText(joined, maxChars) : joined;
+    return {
+        text: maxChars > 0 ? clipText(joined, maxChars) : joined,
+        breakdown,
+        skippedExtSlots,
+    };
 }
 
 async function collectActiveWorldInfo(ctx, recentTexts = [], maxChars = 0) {
@@ -353,13 +422,18 @@ export async function gatherCriticContext(ctx, {
         ? `…（较早前文已按预算裁剪，保留最近 ${capHist} 字）…\n${rawHistory.slice(rawHistory.length - capHist)}`
         : rawHistory;
     const worldInfo = includeWorldInfo ? await collectActiveWorldInfo(ctx, scanTexts, capWorld) : '';
-    const externalMemory = includeExternalMemory ? await collectExternalMemorySummary(ctx, end, capMem) : '';
     const mvuState = includeMvuState ? collectMvuSummary(ctx, targetIndex, mvuBaseline, capMvu) : '';
+    const extMemRes = includeExternalMemory
+        ? await collectExternalMemorySummary(ctx, end, capMem, { worldInfo, charCard, mvuState })
+        : { text: '', breakdown: [], skippedExtSlots: [] };
+    const externalMemory = extMemRes.text;
 
     return {
         charCard,
         worldInfo,
         externalMemory,
+        memoryBreakdown: extMemRes.breakdown,
+        skippedExtSlots: extMemRes.skippedExtSlots,
         mvuState,
         userInput: turnInput.text,
         userInputName: turnInput.name || ctx.name1 || 'User',
@@ -496,6 +570,8 @@ export async function inspectCriticPayloadBudget({ draftText = '', targetIndex, 
     const totalChars = slots.reduce((sum, s) => sum + s.chars, 0);
     return {
         slots,
+        memoryBreakdown: bundle.memoryBreakdown || [],
+        skippedExtSlots: bundle.skippedExtSlots || [],
         totalChars,
         estTokens: Math.ceil(totalChars * 0.7),
         truncated: bundle.truncated,
