@@ -30,6 +30,12 @@ const {
     deleteCritiqueCache,
 } = await import('../src/critic-cache.js');
 const { createStaleStreamGuard } = await import('../src/stream-guard.js');
+const {
+    inspectMvuExtraStatus,
+    prepareDeferredMvuForJob,
+    rollbackDeferredMvuSeed,
+    triggerMvuExtraAnalysis,
+} = await import('../src/mvu-defer.js');
 const { compareSemver } = await import('../src/updater.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
 const {
@@ -170,6 +176,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/critic-engine.js',
         'src/critic-cache.js',
         'src/stream-guard.js',
+        'src/mvu-defer.js',
         'src/diff-engine.js',
         'src/ai-analyzer.js',
         'src/builtin-prompts.js',
@@ -553,6 +560,61 @@ await (async () => {
     } finally {
         delete globalThis.STBaiBaiBook;
     }
+})();
+
+console.log('\n13) Deferred MVU Extra-Model Parsing Tests');
+await (async () => {
+    const fakeMvu = { isDuringExtraAnalysis: () => false };
+    const fakeTH = {
+        getAllEnabledScriptButtons: () => ({
+            'mvu-script-1': [
+                { button_id: 'mvu-script-1_111', button_name: '重新处理变量' },
+                { button_id: 'mvu-script-1_222', button_name: '重试额外模型解析' },
+            ],
+        }),
+    };
+
+    // 1. Inline mode -> stands down cleanly
+    const inlineCtx = { extensionSettings: { mvu_settings: { 更新方式: '随AI输出', 额外模型解析配置: { 启用自动请求: true } } } };
+    assert.equal(inspectMvuExtraStatus(inlineCtx, { mvu: fakeMvu, tavernHelper: fakeTH }).state, 'inline_mode');
+
+    // 2. Extra mode with autoRequest still ON -> warns user to disable MVU auto-request
+    const needOffCtx = { extensionSettings: { mvu_settings: { 更新方式: '额外模型解析', 额外模型解析配置: { 启用自动请求: true } } } };
+    assert.equal(inspectMvuExtraStatus(needOffCtx, { mvu: fakeMvu, tavernHelper: fakeTH }).state, 'need_disable_auto');
+
+    // 3. Extra mode with autoRequest OFF + button present -> ready!
+    const emitted = [];
+    const readyCtx = {
+        extensionSettings: { mvu_settings: { 更新方式: '额外模型解析', 额外模型解析配置: { 启用自动请求: false } } },
+        eventSource: { emit: async id => { emitted.push(id); } },
+        chat: [
+            { is_user: false, swipe_id: 0, variables: [{ stat_data: { hp: 100 }, schema: { type: 'object' }, initialized_lorebooks: {} }] },
+            { is_user: true, mes: '攻击' },
+            { is_user: false, swipe_id: 0, mes: '初稿正文，MVU 未解析' },
+        ],
+    };
+    const st = inspectMvuExtraStatus(readyCtx, { mvu: fakeMvu, tavernHelper: fakeTH });
+    assert.equal(st.state, 'ready');
+    assert.equal(st.retryButtonId, 'mvu-script-1_222');
+
+    // 4. Seeds empty draft slot from previous floor baseline so mvu-compat::prepareMvu succeeds
+    const job = { index: 2, source: readyCtx.chat[2] };
+    const prep = prepareDeferredMvuForJob(readyCtx, job, { mvu: fakeMvu });
+    assert.equal(prep.active, true);
+    assert.equal(prep.seeded, true);
+    assert.equal(readyCtx.chat[2].variables[0].stat_data.hp, 100);
+
+    // 5. Rollback restores clean pre-seed state if rewrite fails
+    rollbackDeferredMvuSeed(readyCtx.chat[2], prep.rollbackInfo);
+    assert.equal(readyCtx.chat[2].variables, undefined);
+
+    // 6. Trigger emits exact official MVU retry button event
+    const trig = await triggerMvuExtraAnalysis(readyCtx, { tavernHelper: fakeTH });
+    assert.equal(trig.triggered, true);
+    assert.deepEqual(emitted, ['mvu-script-1_222']);
+
+    console.log('  [PASS] mvu-defer inspects states, seeds baseline, rolls back cleanly, and emits official MVU retry event');
+    passed++;
 })();
 
 console.log(`\nAll ${passed} tests passed!`);

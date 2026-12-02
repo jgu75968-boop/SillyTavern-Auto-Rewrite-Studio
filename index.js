@@ -20,6 +20,12 @@ import {
     updateCritiqueCacheText,
 } from './src/critic-cache.js';
 import { createStaleStreamGuard } from './src/stream-guard.js';
+import {
+    inspectMvuExtraStatus,
+    prepareDeferredMvuForJob,
+    rollbackDeferredMvuSeed,
+    triggerMvuExtraAnalysis,
+} from './src/mvu-defer.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
     DEFAULT_FEEDBACK,
@@ -108,6 +114,10 @@ export function normalizeSettings(raw) {
     // v4 Studio fields
     if (target.pipelineMode !== 'unified' && target.pipelineMode !== 'dual') {
         target.pipelineMode = 'unified';
+        changed = true;
+    }
+    if (typeof target.deferMvuExtraAnalysis !== 'boolean') {
+        target.deferMvuExtraAnalysis = false;
         changed = true;
     }
 
@@ -855,6 +865,11 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
 
         // ===== Stage 2: Native Rewriter Execution =====
         setStatus(isDual ? '阶段 2/2 准备重写正文' : '正在准备重写');
+        if (cfg.deferMvuExtraAnalysis) {
+            const deferRes = prepareDeferredMvuForJob(ctx, job);
+            job.mvuDeferred = deferRes.active;
+            job.mvuSeedRollback = deferRes.seeded ? deferRes.rollbackInfo : null;
+        }
         prepareMvu(job);
         const instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
         if (canRewriteInplace()) {
@@ -874,7 +889,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
-        if (job.mvu?.active) {
+        if (job.mvu?.active && (!job.mvuDeferred || mvuBusy())) {
             setStatus('等待 MVU 解析窗口');
             await waitMvuWindow(mvuReadyAt, () => sameJob(job) && (job.inplace ? ownsInplace(job) : getContext().chat.at(-1) === job.feedback));
             if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
@@ -927,7 +942,19 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             : (isDual
                 ? (job.reusedCritique ? '已复用保存的审稿意见完成重写，可在工作台查看字级对比' : '双模型审校重写已完成，可在工作台查看字级对比')
                 : '重写已完成，原稿已保存为上一版'));
-        if (job.mvuPending) {
+        if (job.mvuDeferred && !job.stopRequested && !job.cancelled) {
+            setStatus('重写已完成，正在触发 MVU 额外模型解析…');
+            setTimeout(() => {
+                if (!installed || chatKey() !== job.key) return;
+                void triggerMvuExtraAnalysis(getContext()).then(res => {
+                    if (!res.triggered) {
+                        globalThis.toastr?.info(`重写稿已保留；未能自动触发 MVU 额外模型解析（${res.reason}），请手动点击 MVU 按钮解析。`, '墨韵审校');
+                    }
+                }).catch(err => {
+                    console.warn('[Auto Rewrite] Deferred MVU extra analysis failed:', err);
+                });
+            }, 150);
+        } else if (job.mvuPending) {
             globalThis.toastr?.info(job.stopRequested
                 ? '重写稿已保留；变量尚未解析完成，暂沿用本轮初始状态，请在正文完整后重新解析变量。'
                 : '重写稿已保留；未收到新的 MVU 变量快照，已暂沿用本轮初始变量，如需更新请手动重新解析变量。');
@@ -951,6 +978,10 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             const restored = (job.inplace || job.feedback || job.mvu)
                 ? await (job.inplace ? restoreInplace(job) : restore(job)).catch(cleanupError => { console.error('[Auto Rewrite] Cleanup', cleanupError); return false; })
                 : true;
+            if (job.mvuSeedRollback && chatKey() === job.key && getContext().chat[job.index] === job.source) {
+                rollbackDeferredMvuSeed(job.source, job.mvuSeedRollback);
+                void getContext().saveChat?.().catch(() => {});
+            }
             if (installed && chatKey() === job.key) {
                 if (job.savedOnlyCancel) {
                     setStatus('审稿意见已保存，点「复用审稿重写」可免重审直接重写');
@@ -1056,6 +1087,7 @@ export function enable() {
         getSettings: settings,
         saveSettings,
         getView: view,
+        getMvuExtraStatus: () => inspectMvuExtraStatus(getContext()),
         getMultiVersionFloors,
         getRevisionHistory,
         savePromptSnapshot,

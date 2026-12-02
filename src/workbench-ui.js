@@ -399,6 +399,19 @@ function renderWorkbenchMarkup() {
               <div class="rw-card-desc" id="rw_rewriter_route_hint"></div>
             </div>
 
+            <!-- MVU 额外模型解析延迟联动 -->
+            <div class="rw-card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">MVU 额外模型解析联动（省一半额外模型调用）</div>
+                  <div class="rw-card-desc">仅面向 MVU 使用「额外模型解析」的用户；使用「随AI输出」无需开启。</div>
+                </div>
+                <span class="rw-pill" id="rw_defer_mvu_status_pill">未开启</span>
+              </div>
+              ${makeSwitchRow('rw_defer_mvu_extra', '延迟 MVU 额外模型解析（初稿跳过，重写完成后再解析）', '配合在 MVU 设置中关闭「启用自动请求」：正文 1 不白跑额外模型，待重写正文 2 落楼后自动触发一次「重试额外模型解析」')}
+              <div class="rw-card-desc" id="rw_defer_mvu_status_desc"></div>
+            </div>
+
             <!-- AI 对比与提示词优化模型 -->
             <div class="rw-card">
               <div class="rw-card-head">
@@ -786,6 +799,7 @@ export function createWorkbenchUI({
     getSettings,
     saveSettings,
     getView,
+    getMvuExtraStatus,
     getMultiVersionFloors,
     getRevisionHistory,
     savePromptSnapshot,
@@ -1277,6 +1291,34 @@ export function createWorkbenchUI({
             }
         }
         updateRewriterRouteHint(route);
+
+        // Deferred MVU extra-model parsing card
+        const deferOn = Boolean(cfg.deferMvuExtraAnalysis);
+        setChk('rw_defer_mvu_extra', deferOn);
+        const mvuPill = q('rw_defer_mvu_status_pill');
+        const mvuDesc = q('rw_defer_mvu_status_desc');
+        if (mvuPill && mvuDesc) {
+            const st = getMvuExtraStatus?.() || { state: 'no_mvu', message: '未检测到 MVU 框架' };
+            if (!deferOn) {
+                mvuPill.className = 'rw-pill';
+                mvuPill.textContent = st.isExtraMode ? '未开启（当前将按 MVU 原时序解析）' : '未开启';
+                mvuDesc.textContent = st.isExtraMode
+                    ? '检测到你当前使用 MVU「额外模型解析」：如需首稿不触发 MVU、仅在重写后解析一次，请打开上方开关并关闭 MVU 的「启用自动请求」。'
+                    : '使用 MVU「随AI输出」或未启用 MVU 时保持关闭即可。';
+            } else if (st.state === 'ready') {
+                mvuPill.className = 'rw-pill rw-pill-ok';
+                mvuPill.textContent = '已就绪 · 重写后自动解析';
+                mvuDesc.textContent = st.message;
+            } else if (st.state === 'need_disable_auto') {
+                mvuPill.className = 'rw-pill rw-pill-danger';
+                mvuPill.textContent = '待关闭 MVU「启用自动请求」';
+                mvuDesc.textContent = st.message;
+            } else {
+                mvuPill.className = 'rw-pill rw-pill-info';
+                mvuPill.textContent = st.state === 'inline_mode' ? '自动待机（随正文模式）' : '自动待机';
+                mvuDesc.textContent = st.message;
+            }
+        }
 
         // Analyzer config
         const a = cfg.analyzer;
@@ -2236,6 +2278,11 @@ export function createWorkbenchUI({
             if (e.target.value !== trimmed) e.target.value = trimmed;
             onRoute({ model: trimmed });
             updateRewriterRouteHint();
+        });
+        on('rw_defer_mvu_extra', 'change', e => {
+            getSettings().deferMvuExtraAnalysis = e.target.checked;
+            saveSettings();
+            renderModelsTab();
         });
         on('rw_rewriter_refresh_btn', 'click', async e => {
             const btn = e.currentTarget;
