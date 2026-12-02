@@ -40,6 +40,16 @@ const {
     inspectDatabaseUpdateStatus,
     triggerDatabaseUpdate,
 } = await import('../src/database-defer.js');
+const {
+    REWRITER_PROMPT_TEMPLATES,
+    applyRewriterExtensionPrompts,
+    applyTailRewriterPrompts,
+    buildRewriterPromptPlan,
+    clearRewriterExtraPrompts,
+    createEntryFromTemplate,
+    normalizeRewriterPromptSettings,
+    summarizeRewriterPromptStatus,
+} = await import('../src/rewriter-prompt.js');
 const { compareSemver } = await import('../src/updater.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
 const {
@@ -182,6 +192,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/stream-guard.js',
         'src/mvu-defer.js',
         'src/database-defer.js',
+        'src/rewriter-prompt.js',
         'src/diff-engine.js',
         'src/ai-analyzer.js',
         'src/builtin-prompts.js',
@@ -661,5 +672,160 @@ await (async () => {
     console.log('  [PASS] database-defer detects autoUpdateEnabled state and triggers AutoCardUpdaterAPI.triggerUpdate()');
     passed++;
 })();
+
+console.log('\n15) Rewriter Extra Prompt Injection & CoT Suppression Tests');
+test('rewriter-prompt normalizes defaults safely (opt-in OFF) and filters by pipelineMode', () => {
+    assert.ok(REWRITER_PROMPT_TEMPLATES.length >= 3);
+    const settings = {};
+    const changed = normalizeRewriterPromptSettings(settings);
+    assert.equal(changed, true);
+    assert.equal(settings.rewriterPrompt.enabled, false);
+    assert.equal(settings.rewriterPrompt.stripTrailingPrefill, false);
+    assert.equal(settings.rewriterPrompt.entries.length, 1);
+
+    // When master toggle is OFF, plan is completely inactive (Redline #1: zero mutation)
+    const offPlan = buildRewriterPromptPlan(settings, 'unified');
+    assert.equal(offPlan.enabled, false);
+    assert.equal(offPlan.entries.length, 0);
+
+    // Explicit empty list must be preserved on re-normalization
+    const emptyCfg = { rewriterPrompt: { enabled: true, stripTrailingPrefill: false, entries: [] } };
+    normalizeRewriterPromptSettings(emptyCfg);
+    assert.equal(emptyCfg.rewriterPrompt.entries.length, 0);
+
+    // Mode filtering: both vs dual vs unified
+    settings.rewriterPrompt.enabled = true;
+    settings.rewriterPrompt.entries = [
+        { id: 'e1', name: '通用去思维链', enabled: true, scope: 'both', position: 'after_all', role: 'system', depth: 0, content: '跳过思维链' },
+        { id: 'e2', name: '双模型纯正文', enabled: true, scope: 'dual', position: 'after_all', role: 'user', depth: 0, content: '双模型直接输出正文' },
+        { id: 'e3', name: '一体化前置', enabled: true, scope: 'unified', position: 'before_main', role: 'system', depth: 0, content: '一体化系统约束' },
+        { id: 'e4', name: '已停用', enabled: false, scope: 'both', position: 'after_all', role: 'system', depth: 0, content: '不应生效' },
+    ];
+    const uPlan = buildRewriterPromptPlan(settings, 'unified');
+    assert.deepEqual(uPlan.entries.map(e => e.id), ['e1', 'e3']);
+    assert.deepEqual(uPlan.tailEntries.map(e => e.id), ['e1']);
+    assert.deepEqual(uPlan.extEntries.map(e => e.id), ['e3']);
+
+    const dPlan = buildRewriterPromptPlan(settings, 'dual');
+    assert.deepEqual(dPlan.entries.map(e => e.id), ['e1', 'e2']);
+    assert.equal(summarizeRewriterPromptStatus(settings, 'dual').active, true);
+    assert.ok(summarizeRewriterPromptStatus(settings, 'dual').pillText.includes('2 条注入'));
+});
+
+test('applyRewriterExtensionPrompts injects slotted prompts with macro sub, tool-depth offset, and clean teardown', () => {
+    const extPrompts = {};
+    const calls = [];
+    const mockCtx = {
+        extensionPrompts: extPrompts,
+        chat: [
+            { is_user: true, mes: '你好' },
+            { is_user: false, mes: '初稿' },
+            { is_system: false, extra: { tool_invocations: [{}] }, mes: 'tool call' },
+        ],
+        substituteParams: text => text.replace(/\{\{char\}\}/g, '唐舞琳'),
+        setExtensionPrompt: (key, value, position, depth, scan, role) => {
+            extPrompts[key] = { value, position, depth, scan, role };
+            calls.push({ key, value, position, depth, role });
+        },
+    };
+    const settings = {
+        rewriterPrompt: {
+            enabled: true,
+            stripTrailingPrefill: false,
+            entries: [
+                { id: 'b1', name: '顶部', enabled: true, scope: 'both', position: 'before_main', role: 'system', depth: 0, content: '针对{{char}}重写' },
+                { id: 'a1', name: '主后', enabled: true, scope: 'both', position: 'after_main', role: 'user', depth: 0, content: '保持自然' },
+                { id: 'c1', name: '对话内', enabled: true, scope: 'both', position: 'in_chat', role: 'system', depth: 1, content: '不要输出思维链' },
+                { id: 't1', name: '末尾', enabled: true, scope: 'both', position: 'after_all', role: 'system', depth: 0, content: '最末尾覆盖' },
+            ],
+        },
+    };
+    const job = {
+        id: 'job123',
+        inplace: true,
+        index: 1,
+        extraPromptPlan: buildRewriterPromptPlan(settings, 'unified'),
+        extraInjectionKeys: [],
+        extraPromptArmed: true,
+    };
+
+    // OpenAI CC mode: only 3 non-tail entries go to extensionPrompts; tool continuation shifts in_chat depth by +2
+    const res = applyRewriterExtensionPrompts(mockCtx, job, 'normal');
+    assert.equal(res.applied, 3);
+    assert.ok(res.keys.every(k => k.startsWith('auto_rewrite_job123_extra_')));
+    assert.equal(calls[0].position, 2); // BEFORE_PROMPT
+    assert.equal(calls[0].value, '针对唐舞琳重写');
+    assert.equal(calls[1].position, 0); // IN_PROMPT
+    assert.equal(calls[1].role, 1); // USER
+    assert.equal(calls[2].position, 1); // IN_CHAT
+    assert.equal(calls[2].depth, 3); // baseDepth(2) + entry.depth(1)
+
+    // Non-OpenAI fallback routes after_all entries into IN_CHAT depth 0
+    const fbRes = applyRewriterExtensionPrompts(mockCtx, job, 'swipe', { fallbackTailToInChat: true });
+    assert.equal(fbRes.applied, 4);
+
+    // Deterministic cleanup removes all keys and disarms
+    clearRewriterExtraPrompts(mockCtx, job);
+    assert.equal(Object.keys(extPrompts).length, 0);
+    assert.equal(job.extraInjectionKeys.length, 0);
+    assert.equal(job.extraPromptArmed, false);
+});
+
+test('applyTailRewriterPrompts appends after preset CoT, strips trailing assistant prefill safely, and ignores disarmed jobs', () => {
+    const tpl = createEntryFromTemplate('skip_cot');
+    const settings = {
+        rewriterPrompt: {
+            enabled: true,
+            stripTrailingPrefill: true,
+            entries: [
+                { ...tpl, content: '请{{char}}跳过原思维链，直接输出新正文。' },
+                { id: 'prefill', name: '自定义预填', enabled: true, scope: 'both', position: 'after_all', role: 'assistant', depth: 0, content: '<content>\n' },
+            ],
+        },
+    };
+    const job = {
+        id: 'job456',
+        original: { mes: '这是初稿正文。' },
+        extraPromptPlan: buildRewriterPromptPlan(settings, 'dual'),
+        extraPromptArmed: true,
+    };
+
+    const messages = [
+        { role: 'system', content: 'Main Prompt' },
+        { role: 'user', content: '本轮玩家输入' },
+        { role: 'assistant', content: '这是初稿正文。' },
+        { role: 'user', content: '独立审稿意见：精简台词' },
+        { role: 'system', content: '原预设后置思维链指令：先输出<thinking>草稿本' },
+        { role: 'assistant', content: '<thinking>\n✿ 草稿本：' },
+    ];
+    const out = applyTailRewriterPrompts(messages, job, {
+        substituteParams: t => t.replace(/\{\{char\}\}/g, '唐舞琳'),
+    });
+    assert.equal(out.mutated, true);
+    assert.equal(out.strippedPrefills, 1);
+    assert.equal(out.appended, 2);
+    assert.ok(!messages.some(m => m.content.includes('✿ 草稿本')));
+    assert.equal(messages[messages.length - 2].role, 'system');
+    assert.equal(messages[messages.length - 2].content, '请唐舞琳跳过原思维链，直接输出新正文。');
+    assert.equal(messages[messages.length - 1].role, 'assistant');
+    assert.equal(messages[messages.length - 1].content, '<content>');
+
+    // Safety: never strip tool_calls or the draft message itself, and never mutate when disarmed
+    const toolMsgs = [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'tc1' }] },
+    ];
+    const toolOut = applyTailRewriterPrompts(toolMsgs, job);
+    assert.equal(toolOut.strippedPrefills, 0);
+
+    job.extraPromptArmed = false;
+    const snapLen = toolMsgs.length;
+    assert.equal(applyTailRewriterPrompts(toolMsgs, job).mutated, false);
+    assert.equal(toolMsgs.length, snapLen);
+
+    // Static check: workbench-ui protects rewriter prompt list inputs from background sync focus theft
+    const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+    assert.ok(wbJs.includes('rw_rwprompt_list') && wbJs.includes('listEl.contains(shadowRoot.activeElement)'));
+});
 
 console.log(`\nAll ${passed} tests passed!`);

@@ -39,6 +39,10 @@ import {
     triggerStExtensionUpdate,
 } from './updater.js';
 import { detectEcosystemCompat, inspectCriticPayloadBudget } from './critic-engine.js';
+import {
+    createEntryFromTemplate,
+    summarizeRewriterPromptStatus,
+} from './rewriter-prompt.js';
 
 const VERSION = CURRENT_VERSION;
 const HOST_ID = 'starw-workbench-host';
@@ -397,6 +401,29 @@ function renderWorkbenchMarkup() {
                 </div>
               </div>
               <div class="rw-card-desc" id="rw_rewriter_route_hint"></div>
+
+              <!-- 重写阶段额外注入提示词 -->
+              <div class="rw-inj-section">
+                <div class="rw-row-between">
+                  <div>
+                    <div class="rw-card-title" style="font-size:14px;">正文模型额外注入提示词（仅重写阶段临时生效）</div>
+                    <div class="rw-card-desc" id="rw_rwprompt_status_desc">默认关闭，保持原版发包 100% 不变；开启后仅在执行正文重写时临时注入，绝不污染首轮正常对话。</div>
+                  </div>
+                  <span class="rw-pill" id="rw_rwprompt_status_pill">未开启</span>
+                </div>
+
+                ${makeSwitchRow('rw_rwprompt_enabled', '启用重写专用额外注入提示词', '仅在正文重写发包时临时注入（支持最末尾追加压制原预设思维链、对话内按深度注入或主提示词前后注入），结束后自动清除')}
+                ${makeSwitchRow('rw_rwprompt_strip_prefill', '移除原预设末尾 assistant 预填（防强行拉起原思维链）', '仅在上方总开关开启且重写发包时生效：自动剥离原预设尾部自带的 assistant 引导头（如 <thinking> / 草稿本预填）')}
+
+                <div class="rw-row">
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rwprompt_tpl_skip_cot">+ 跳过原预设思维链</button>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rwprompt_tpl_skip_mvu">+ 跳过思维链(保留MVU)</button>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rwprompt_tpl_dual_prose">+ 双模型纯正文直出</button>
+                  <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_rwprompt_add_blank">+ 空白自定义条目</button>
+                </div>
+
+                <div class="rw-inj-list" id="rw_rwprompt_list"></div>
+              </div>
             </div>
 
             <!-- 重写后置联动：MVU 额外模型解析 & 数据库自动更新 -->
@@ -1174,12 +1201,16 @@ export function createWorkbenchUI({
         const compatBox = q('rw_ov_compat_pills');
         if (compatBox) {
             const eco = detectEcosystemCompat();
+            const rwpStatus = summarizeRewriterPromptStatus(cfg, cfg.pipelineMode);
             const tags = [
                 `<span class="rw-pill ${eco.mvu ? 'rw-pill-ok' : ''}">MVU 变量：${eco.mvu ? '已连接' : '未启用'}</span>`,
                 `<span class="rw-pill ${eco.baibai ? 'rw-pill-ok' : ''}">柏宝书：${eco.baibai ? '已连接' : '未检测到'}</span>`,
                 `<span class="rw-pill ${eco.qqj ? 'rw-pill-ok' : ''}">千千结：${eco.qqj ? '已连接' : '未检测到'}</span>`,
                 `<span class="rw-pill ${eco.acu ? 'rw-pill-ok' : ''}">数据库：${eco.acu ? '已连接' : '未检测到'}</span>`,
             ];
+            if (cfg.rewriterPrompt?.enabled) {
+                tags.push(`<span class="rw-pill ${rwpStatus.pillTone || 'rw-pill-info'}">正文额外注入：${escapeHtml(rwpStatus.pillText)}</span>`);
+            }
             compatBox.innerHTML = tags.join('');
         }
 
@@ -1249,6 +1280,122 @@ export function createWorkbenchUI({
             : `当前重写解析目标：${route.label} · ${route.model || '默认模型'}（主对话 API：${route.mainSource || '未知'} / ${route.mainModel || '默认'}）`;
     }
 
+    function updateRewriterPromptStatusHeader(cfg = getSettings()) {
+        const st = summarizeRewriterPromptStatus(cfg, cfg.pipelineMode);
+        const pill = q('rw_rwprompt_status_pill');
+        const desc = q('rw_rwprompt_status_desc');
+        if (pill) {
+            pill.className = `rw-pill${st.pillTone ? ` ${st.pillTone}` : ''}`;
+            pill.textContent = st.pillText;
+        }
+        if (desc) desc.textContent = st.hint;
+    }
+
+    function renderRewriterPromptSection(cfg = getSettings(), { forceRebuild = false } = {}) {
+        const rp = cfg.rewriterPrompt || { enabled: false, stripTrailingPrefill: false, entries: [] };
+        const enEl = q('rw_rwprompt_enabled');
+        if (enEl) enEl.checked = Boolean(rp.enabled);
+        const stripEl = q('rw_rwprompt_strip_prefill');
+        if (stripEl) stripEl.checked = Boolean(rp.stripTrailingPrefill);
+
+        updateRewriterPromptStatusHeader(cfg);
+
+        const listEl = q('rw_rwprompt_list');
+        if (!listEl) return;
+
+        const entries = Array.isArray(rp.entries) ? rp.entries : [];
+        const sig = entries.map(e => e.id).join('|');
+        const activeInside = Boolean(shadowRoot?.activeElement && listEl.contains(shadowRoot.activeElement));
+        if (!forceRebuild && activeInside && listEl.dataset.sig === sig) {
+            return;
+        }
+
+        if (forceRebuild || listEl.dataset.sig !== sig) {
+            listEl.dataset.sig = sig;
+            if (!entries.length) {
+                listEl.innerHTML = '<div class="rw-empty">暂无重写额外注入条目。点击上方模板按钮或「+ 空白自定义条目」即可添加。</div>';
+                return;
+            }
+            listEl.innerHTML = entries.map((entry, idx) => `
+              <div class="rw-inj-item${entry.enabled ? '' : ' is-disabled'}" data-rwp-id="${escapeHtml(entry.id)}">
+                <div class="rw-inj-head">
+                  <label class="rw-switch" title="启用或停用本条注入提示词">
+                    <input type="checkbox" data-rwp-field="enabled" ${entry.enabled ? 'checked' : ''} />
+                    <span class="rw-switch-track"></span>
+                  </label>
+                  <input type="text" class="rw-input rw-inj-name" data-rwp-field="name" value="${escapeHtml(entry.name || '')}" placeholder="条目名称，例如：跳过原预设思维链" />
+                  <div class="rw-row">
+                    <button type="button" class="rw-btn rw-btn-sm" data-rwp-action="up" ${idx === 0 ? 'disabled' : ''}>上移</button>
+                    <button type="button" class="rw-btn rw-btn-sm" data-rwp-action="down" ${idx === entries.length - 1 ? 'disabled' : ''}>下移</button>
+                    <button type="button" class="rw-btn rw-btn-sm rw-btn-danger" data-rwp-action="delete">删除</button>
+                  </div>
+                </div>
+                <div class="rw-grid-3">
+                  <div class="rw-field">
+                    <label>适用模式</label>
+                    <select class="rw-select" data-rwp-field="scope">
+                      <option value="both" ${entry.scope === 'both' ? 'selected' : ''}>一体化 + 双模型均生效</option>
+                      <option value="dual" ${entry.scope === 'dual' ? 'selected' : ''}>仅双模型阶段 2 生效</option>
+                      <option value="unified" ${entry.scope === 'unified' ? 'selected' : ''}>仅一体化模式生效</option>
+                    </select>
+                  </div>
+                  <div class="rw-field">
+                    <label>注入位置</label>
+                    <select class="rw-select" data-rwp-field="position">
+                      <option value="after_all" ${entry.position === 'after_all' ? 'selected' : ''}>最末尾追加（压制原预设思维链推荐）</option>
+                      <option value="in_chat" ${entry.position === 'in_chat' ? 'selected' : ''}>对话内按深度注入（IN_CHAT）</option>
+                      <option value="after_main" ${entry.position === 'after_main' ? 'selected' : ''}>主提示词之后（IN_PROMPT）</option>
+                      <option value="before_main" ${entry.position === 'before_main' ? 'selected' : ''}>主提示词之前（BEFORE_PROMPT）</option>
+                    </select>
+                  </div>
+                  <div class="rw-field">
+                    <label>注入角色</label>
+                    <select class="rw-select" data-rwp-field="role">
+                      <option value="system" ${entry.role === 'system' ? 'selected' : ''}>system（指令权重最高·推荐）</option>
+                      <option value="user" ${entry.role === 'user' ? 'selected' : ''}>user（作为用户补充指令）</option>
+                      <option value="assistant" ${entry.role === 'assistant' ? 'selected' : ''}>assistant（可作重写预填）</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="rw-field" data-rwp-depth-wrap style="${entry.position === 'in_chat' ? '' : 'display:none;'}">
+                  <label>对话内注入深度（0 = 最新回复/修改意见处，数字越大越靠前）</label>
+                  <input type="number" class="rw-input" data-rwp-field="depth" min="0" max="20" value="${Number(entry.depth) || 0}" />
+                </div>
+                <div class="rw-field">
+                  <div class="rw-row-between">
+                    <label>注入提示词内容（支持 {{user}} / {{char}} 等酒馆宏）</label>
+                    <span class="rw-ver-tag" data-rwp-chars>${(entry.content || '').length} 字</span>
+                  </div>
+                  <textarea class="rw-textarea" rows="4" data-rwp-field="content" placeholder="输入要在重写阶段注入给正文模型的额外提示词，例如要求跳过原预设思维链…">${escapeHtml(entry.content || '')}</textarea>
+                </div>
+              </div>`).join('');
+            return;
+        }
+
+        // In-place safe sync for non-focused controls when structure is unchanged
+        for (const entry of entries) {
+            const card = listEl.querySelector(`[data-rwp-id="${CSS.escape(entry.id)}"]`);
+            if (!card) continue;
+            card.classList.toggle('is-disabled', !entry.enabled);
+            const chk = card.querySelector('[data-rwp-field="enabled"]');
+            if (chk) chk.checked = Boolean(entry.enabled);
+            const nameEl = card.querySelector('[data-rwp-field="name"]');
+            if (nameEl && !isFocusedEditable(nameEl) && nameEl.value !== (entry.name || '')) nameEl.value = entry.name || '';
+            const contentEl = card.querySelector('[data-rwp-field="content"]');
+            if (contentEl && !isFocusedEditable(contentEl) && contentEl.value !== (entry.content || '')) contentEl.value = entry.content || '';
+            const charsEl = card.querySelector('[data-rwp-chars]');
+            if (charsEl) charsEl.textContent = `${(entry.content || '').length} 字`;
+            const depthEl = card.querySelector('[data-rwp-field="depth"]');
+            if (depthEl && !isFocusedEditable(depthEl) && depthEl.value !== String(Number(entry.depth) || 0)) depthEl.value = String(Number(entry.depth) || 0);
+            const depthWrap = card.querySelector('[data-rwp-depth-wrap]');
+            if (depthWrap) depthWrap.style.display = entry.position === 'in_chat' ? '' : 'none';
+            for (const f of ['scope', 'position', 'role']) {
+                const sel = card.querySelector(`[data-rwp-field="${f}"]`);
+                if (sel && shadowRoot?.activeElement !== sel && sel.value !== entry[f]) sel.value = entry[f];
+            }
+        }
+    }
+
     function renderModelsTab() {
         const cfg = getSettings();
         const isDual = cfg.pipelineMode === 'dual';
@@ -1307,6 +1454,7 @@ export function createWorkbenchUI({
             }
         }
         updateRewriterRouteHint(route);
+        renderRewriterPromptSection(cfg);
 
         // Deferred MVU extra-model parsing card
         const deferOn = Boolean(cfg.deferMvuExtraAnalysis);
@@ -1598,6 +1746,16 @@ export function createWorkbenchUI({
             label: '[双模型] 审稿转重写交接模板',
             content: cfg.critic.handoffTemplate || '',
         });
+        for (const entry of cfg.rewriterPrompt?.entries || []) {
+            items.push({
+                key: `rewriter_extra:${entry.id}`,
+                kind: 'rewriter_extra',
+                id: entry.id,
+                name: entry.name || '未命名正文注入提示词',
+                label: `[正文额外注入] ${entry.name || '未命名'}${entry.enabled ? '' : '（已停用）'}`,
+                content: entry.content || '',
+            });
+        }
         return items;
     }
 
@@ -1777,6 +1935,9 @@ export function createWorkbenchUI({
             cfg.critic.handoffTemplate = nextText;
         } else if (current.kind === 'feedback_entry') {
             const entry = cfg.feedbackEntries.find(e => e.id === current.id);
+            if (entry) entry.content = nextText;
+        } else if (current.kind === 'rewriter_extra') {
+            const entry = cfg.rewriterPrompt?.entries?.find(e => e.id === current.id);
             if (entry) entry.content = nextText;
         }
         saveSettings();
@@ -2327,6 +2488,116 @@ export function createWorkbenchUI({
             onRoute({ model: trimmed });
             updateRewriterRouteHint();
         });
+
+        // Rewriter extra prompt injection bindings
+        on('rw_rwprompt_enabled', 'change', e => {
+            const cfg = getSettings();
+            cfg.rewriterPrompt.enabled = e.target.checked;
+            saveSettings();
+            updateRewriterPromptStatusHeader(cfg);
+            renderOverview();
+        });
+        on('rw_rwprompt_strip_prefill', 'change', e => {
+            const cfg = getSettings();
+            cfg.rewriterPrompt.stripTrailingPrefill = e.target.checked;
+            saveSettings();
+            updateRewriterPromptStatusHeader(cfg);
+            renderOverview();
+        });
+        const addRewriterPromptTemplate = tplKey => {
+            const cfg = getSettings();
+            const created = createEntryFromTemplate(tplKey);
+            cfg.rewriterPrompt.entries.push(created);
+            saveSettings();
+            renderRewriterPromptSection(cfg, { forceRebuild: true });
+            renderOverview();
+            globalThis.toastr?.success(`已添加「${created.name}」${cfg.rewriterPrompt.enabled ? '' : '（记得开启上方总开关生效）'}`);
+        };
+        on('rw_rwprompt_tpl_skip_cot', 'click', () => addRewriterPromptTemplate('skip_cot'));
+        on('rw_rwprompt_tpl_skip_mvu', 'click', () => addRewriterPromptTemplate('skip_cot_keep_mvu'));
+        on('rw_rwprompt_tpl_dual_prose', 'click', () => addRewriterPromptTemplate('dual_prose_only'));
+        on('rw_rwprompt_add_blank', 'click', () => addRewriterPromptTemplate(''));
+
+        const rwPromptList = q('rw_rwprompt_list');
+        if (rwPromptList) {
+            rwPromptList.addEventListener('click', e => {
+                const btn = e.target.closest?.('[data-rwp-action]');
+                if (!btn) return;
+                const card = btn.closest('[data-rwp-id]');
+                const id = card?.dataset?.rwpId;
+                if (!id) return;
+                const cfg = getSettings();
+                const list = cfg.rewriterPrompt?.entries;
+                if (!Array.isArray(list)) return;
+                const idx = list.findIndex(item => item.id === id);
+                if (idx < 0) return;
+                const action = btn.dataset.rwpAction;
+                if (action === 'up' && idx > 0) {
+                    [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]];
+                } else if (action === 'down' && idx < list.length - 1) {
+                    [list[idx], list[idx + 1]] = [list[idx + 1], list[idx]];
+                } else if (action === 'delete') {
+                    list.splice(idx, 1);
+                } else {
+                    return;
+                }
+                saveSettings();
+                renderRewriterPromptSection(cfg, { forceRebuild: true });
+                renderOverview();
+            });
+
+            rwPromptList.addEventListener('input', e => {
+                const target = e.target;
+                const field = target?.dataset?.rwpField;
+                if (!field || !['name', 'content', 'depth'].includes(field)) return;
+                const card = target.closest?.('[data-rwp-id]');
+                const id = card?.dataset?.rwpId;
+                if (!id) return;
+                const cfg = getSettings();
+                const entry = cfg.rewriterPrompt?.entries?.find(item => item.id === id);
+                if (!entry) return;
+                if (field === 'depth') {
+                    entry.depth = Math.max(0, Math.min(20, Math.floor(Number(target.value) || 0)));
+                } else {
+                    entry[field] = target.value;
+                    if (field === 'content') {
+                        const charsEl = card.querySelector('[data-rwp-chars]');
+                        if (charsEl) charsEl.textContent = `${target.value.length} 字`;
+                    }
+                }
+                saveSettings();
+                updateRewriterPromptStatusHeader(cfg);
+            });
+
+            rwPromptList.addEventListener('change', e => {
+                const target = e.target;
+                const field = target?.dataset?.rwpField;
+                if (!field || !['enabled', 'scope', 'position', 'role', 'depth'].includes(field)) return;
+                const card = target.closest?.('[data-rwp-id]');
+                const id = card?.dataset?.rwpId;
+                if (!id) return;
+                const cfg = getSettings();
+                const entry = cfg.rewriterPrompt?.entries?.find(item => item.id === id);
+                if (!entry) return;
+                if (field === 'enabled') {
+                    entry.enabled = Boolean(target.checked);
+                    card.classList.toggle('is-disabled', !entry.enabled);
+                } else if (field === 'depth') {
+                    const v = Math.max(0, Math.min(20, Math.floor(Number(target.value) || 0)));
+                    entry.depth = v;
+                    target.value = String(v);
+                } else {
+                    entry[field] = target.value;
+                    if (field === 'position') {
+                        const depthWrap = card.querySelector('[data-rwp-depth-wrap]');
+                        if (depthWrap) depthWrap.style.display = entry.position === 'in_chat' ? '' : 'none';
+                    }
+                }
+                saveSettings();
+                updateRewriterPromptStatusHeader(cfg);
+                renderOverview();
+            });
+        }
         on('rw_defer_mvu_extra', 'change', e => {
             getSettings().deferMvuExtraAnalysis = e.target.checked;
             saveSettings();

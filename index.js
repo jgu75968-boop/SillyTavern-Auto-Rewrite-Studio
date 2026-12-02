@@ -30,6 +30,13 @@ import {
     inspectDatabaseUpdateStatus,
     triggerDatabaseUpdate,
 } from './src/database-defer.js';
+import {
+    applyRewriterExtensionPrompts,
+    applyTailRewriterPrompts,
+    buildRewriterPromptPlan,
+    clearRewriterExtraPrompts,
+    normalizeRewriterPromptSettings,
+} from './src/rewriter-prompt.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
     DEFAULT_FEEDBACK,
@@ -210,6 +217,10 @@ export function normalizeSettings(raw) {
         changed = true;
     }
 
+    if (normalizeRewriterPromptSettings(target)) {
+        changed = true;
+    }
+
     if (!Array.isArray(target.promptSnapshots)) {
         target.promptSnapshots = [];
         changed = true;
@@ -260,6 +271,10 @@ function restorePromptSnapshot(snapshotId) {
     } else if (snap.targetKind === 'feedback_entry') {
         const entry = cfg.feedbackEntries.find(e => e.id === snap.targetId);
         if (!entry) return { ok: false, reason: '原条目已被删除，无法原地恢复' };
+        entry.content = snap.previousContent;
+    } else if (snap.targetKind === 'rewriter_extra') {
+        const entry = cfg.rewriterPrompt?.entries?.find(e => e.id === snap.targetId);
+        if (!entry) return { ok: false, reason: '原重写注入条目已被删除，无法原地恢复' };
         entry.content = snap.previousContent;
     } else {
         return { ok: false, reason: '未知快照类型' };
@@ -739,6 +754,9 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         criticModel: '',
         criticElapsedMs: 0,
         feedbackSummary: feedback,
+        extraPromptPlan: buildRewriterPromptPlan(cfg, isDual ? 'dual' : 'unified'),
+        extraInjectionKeys: [],
+        extraPromptArmed: false,
         notice: notice ?? beginNotice(),
         quickUsedText: quickText,
         timing: {
@@ -905,6 +923,14 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
 
         job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
+        const liveCtx = getContext();
+        job.extraPromptPlan = buildRewriterPromptPlan(settings(), job.pipelineMode);
+        applyRewriterExtensionPrompts(liveCtx, job, job.inplace ? 'swipe' : 'normal', {
+            fallbackTailToInChat: liveCtx.mainApi !== 'openai',
+            promptTypes: core.extension_prompt_types,
+            promptRoles: core.extension_prompt_roles,
+        });
+        job.extraPromptArmed = Boolean(job.extraPromptPlan?.enabled);
         job.generating = true;
         setStatus(`${isDual ? '阶段 2/2 正在重写' : (automatic ? '正在自动重写' : '正在重写')} · ${job.route.label}`);
         let last;
@@ -1025,6 +1051,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     } finally {
         job.criticAbort?.abort();
         clearInplacePrompts(job);
+        clearRewriterExtraPrompts(getContext(), job);
         job.route?.release();
         job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
         showStaging();
@@ -1177,7 +1204,11 @@ export function enable() {
     });
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
         if (dryRun) return;
-        if (mvuBusy()) { if (running?.inplace) clearInplacePrompts(running); return; }
+        if (mvuBusy()) {
+            if (running?.inplace) clearInplacePrompts(running);
+            clearRewriterExtraPrompts(getContext(), running);
+            return;
+        }
         if (running) {
             if (running.stage === 'critique') {
                 // Allow aux API (e.g. same_as_main generateRaw / quiet) during critique stage without self-cancelling
@@ -1189,7 +1220,11 @@ export function enable() {
                 return;
             }
             if (running.inplace) {
-                if (type === 'quiet') { clearInplacePrompts(running); return; }
+                if (type === 'quiet') {
+                    clearInplacePrompts(running);
+                    clearRewriterExtraPrompts(getContext(), running);
+                    return;
+                }
                 const rootSwipe = running.awaitingNativeSwipe && !running.nativeStarted && type === 'swipe';
                 const toolContinuation = running.nativeStarted && type === 'normal' && ownsInplace(running)
                     && getContext().chat.slice(running.index + 1).some(m => Array.isArray(m.extra?.tool_invocations));
@@ -1197,8 +1232,26 @@ export function enable() {
                     running.replyReceived = false;
                     running.nativeStarted = true;
                     updateInplacePrompts(running, type);
+                    const curCtx = getContext();
+                    applyRewriterExtensionPrompts(curCtx, running, type, {
+                        fallbackTailToInChat: curCtx.mainApi !== 'openai',
+                        promptTypes: core.extension_prompt_types,
+                        promptRoles: core.extension_prompt_roles,
+                    });
+                    running.extraPromptArmed = Boolean(running.extraPromptPlan?.enabled);
                     return;
                 }
+            }
+            if (type === 'quiet') {
+                clearRewriterExtraPrompts(getContext(), running);
+            } else if (running.generating && options?.automatic_trigger) {
+                const curCtx = getContext();
+                applyRewriterExtensionPrompts(curCtx, running, type || 'normal', {
+                    fallbackTailToInChat: curCtx.mainApi !== 'openai',
+                    promptTypes: core.extension_prompt_types,
+                    promptRoles: core.extension_prompt_roles,
+                });
+                running.extraPromptArmed = Boolean(running.extraPromptPlan?.enabled);
             }
             if (!running.generating || !options?.automatic_trigger) {
                 running.cancelled = true;
@@ -1254,6 +1307,15 @@ export function enable() {
         if (running || Number(id) !== currentCtx.chat.length - 1) return;
         if (syncMvuChat(currentCtx.chat[Number(id)])) await currentCtx.saveChat();
     });
+    subscribe(events.CHAT_COMPLETION_PROMPT_READY, eventData => {
+        if (!eventData || eventData.dryRun || !Array.isArray(eventData.chat)) return;
+        if (!running || !running.generating || running.cancelled || running.stage !== 'rewrite' || !running.extraPromptArmed) return;
+        if (mvuBusy()) return;
+        const curCtx = getContext();
+        applyTailRewriterPrompts(eventData.chat, running, {
+            substituteParams: typeof curCtx?.substituteParams === 'function' ? text => curCtx.substituteParams(text) : undefined,
+        });
+    });
     subscribe(events.GENERATION_STOPPED, generationId => {
         if (typeof generationId === 'string' && generationId) return;
         clearPending();
@@ -1277,6 +1339,7 @@ export function enable() {
                     if (job.inplace) rememberStoppedInplace(job);
                     else rememberStoppedFallback(job);
                     clearInplacePrompts(job);
+                    clearRewriterExtraPrompts(getContext(), job);
                     void getContext().saveChat().catch(error => console.error('[Auto Rewrite] Save stopped draft', error));
                 }
             } else {
@@ -1347,6 +1410,7 @@ export function disable() {
         job.cancelled = true;
         job.criticAbort?.abort();
         clearInplacePrompts(job);
+        clearRewriterExtraPrompts(getContext(), job);
         if (job.generating) getContext().stopGeneration();
     }
     const ctx = getContext();

@@ -1375,6 +1375,48 @@ svg {
   flex-shrink: 0;
 }
 
+/* ========== Rewriter Extra Prompt Injection List ========== */
+.rw-inj-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  margin-top: 4px;
+  border-top: 1px solid var(--rw-line);
+}
+
+.rw-inj-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rw-inj-item {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--rw-surface-2);
+  border: 1px solid var(--rw-line);
+}
+
+.rw-inj-item.is-disabled {
+  opacity: 0.68;
+}
+
+.rw-inj-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rw-inj-head .rw-inj-name {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
 /* ========== Mobile & Compact Landscape Responsive ========== */
 @media (max-width: 820px), (max-height: 540px) {
   .rw-overlay {
