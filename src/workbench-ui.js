@@ -218,6 +218,10 @@ function renderWorkbenchMarkup() {
                     <span class="rw-easy-api-label">重写模型（阶段 2 写正文）</span>
                     <span class="rw-easy-api-val" id="rw_easy_rewriter_val">-</span>
                   </div>
+                  <div class="rw-easy-api-row">
+                    <span class="rw-easy-api-label">重写对话补全预设</span>
+                    <span class="rw-easy-api-val" id="rw_easy_preset_val">-</span>
+                  </div>
                 </div>
 
                 <div class="rw-easy-step">
@@ -480,6 +484,13 @@ function renderWorkbenchMarkup() {
                   <input type="text" id="rw_rewriter_model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="留空表示使用所选配置的默认模型" />
                   <datalist id="rw_rewriter_model_list"></datalist>
                 </div>
+              </div>
+              <div class="rw-field">
+                <label for="rw_rewriter_preset">重写专用「对话补全预设」（留空沿用正文当前预设）</label>
+                <select id="rw_rewriter_preset" class="rw-select"></select>
+              </div>
+              <div class="rw-pro-only">
+                ${makeSwitchRow('rw_rewriter_preset_prompts_only', '仅借用该预设的提示词与排序，保留当前正文采样参数', '默认关闭：重写时完整切换为所选对话补全预设（含提示词 + 温度 / Top P / Max Tokens 等），结束后无感自动还原；开启后：只换提示词与后处理，沿用主对话采样设置')}
               </div>
               <div class="rw-card-desc" id="rw_rewriter_route_hint"></div>
 
@@ -952,6 +963,8 @@ export function createWorkbenchUI({
     onJump,
     getRouting,
     onRoute,
+    getPresetRouting,
+    onPresetRoute,
     onRefreshModels,
     onAuto,
     onQuickChange,
@@ -1313,6 +1326,7 @@ export function createWorkbenchUI({
         const cfg = getSettings();
         const v = getView();
         const route = getRouting();
+        const presetRoute = getPresetRouting?.() || { label: '沿用正文当前预设', selected: '', missing: false, active: false, error: '' };
         const isDual = cfg.pipelineMode === 'dual';
 
         const statMode = q('rw_stat_mode');
@@ -1320,7 +1334,10 @@ export function createWorkbenchUI({
         const statCritic = q('rw_stat_critic');
         if (statCritic) statCritic.textContent = isDual ? describeAuxConfig(cfg.critic) : '未启用（当前为一体化模式）';
         const statRewriter = q('rw_stat_rewriter');
-        if (statRewriter) statRewriter.textContent = route.error || `${route.label} · ${route.model || '默认模型'}`;
+        if (statRewriter) {
+            const modelPart = route.error || `${route.label} · ${route.model || '默认模型'}`;
+            statRewriter.textContent = presetRoute.selected ? `${modelPart} ｜ 预设：${presetRoute.label}` : modelPart;
+        }
 
         const statusLine = q('rw_ov_status_line');
         if (statusLine) statusLine.textContent = `当前状态：${v.status}`;
@@ -1335,6 +1352,10 @@ export function createWorkbenchUI({
                 `<span class="rw-pill ${eco.qqj ? 'rw-pill-ok' : ''}">千千结：${eco.qqj ? '已连接' : '未检测到'}</span>`,
                 `<span class="rw-pill ${eco.acu ? 'rw-pill-ok' : ''}">数据库：${eco.acu ? '已连接' : '未检测到'}</span>`,
             ];
+            if (presetRoute.selected) {
+                const pTone = presetRoute.missing ? 'rw-pill-danger' : (presetRoute.active ? 'rw-pill-ok' : 'rw-pill-info');
+                tags.push(`<span class="rw-pill ${pTone}">重写预设：${escapeHtml(presetRoute.label)}</span>`);
+            }
             if (cfg.rewriterPrompt?.enabled) {
                 tags.push(`<span class="rw-pill ${rwpStatus.pillTone || 'rw-pill-info'}">正文额外注入：${escapeHtml(rwpStatus.pillText)}</span>`);
             }
@@ -1402,6 +1423,10 @@ export function createWorkbenchUI({
         if (easyRewriterVal) {
             easyRewriterVal.textContent = route.error || `${route.label} · ${route.model || '沿用主对话默认模型'}`;
         }
+        const easyPresetVal = q('rw_easy_preset_val');
+        if (easyPresetVal) {
+            easyPresetVal.textContent = presetRoute.error || presetRoute.label;
+        }
         const easyAuto = q('rw_easy_auto_toggle');
         if (easyAuto) easyAuto.checked = Boolean(cfg.auto);
         const easySkipCot = q('rw_easy_skip_cot_toggle');
@@ -1430,12 +1455,18 @@ export function createWorkbenchUI({
         setSelectOptionsIfChanged(selectEl, html, currentId || '');
     }
 
-    function updateRewriterRouteHint(route = getRouting()) {
+    function updateRewriterRouteHint(route = getRouting(), presetRoute = getPresetRouting?.()) {
         const rwHint = q('rw_rewriter_route_hint');
         if (!rwHint) return;
-        rwHint.textContent = route.error
-            ? `注意：${route.error}`
+        const modelText = route.error
+            ? `模型注意：${route.error}`
             : `当前重写解析目标：${route.label} · ${route.model || '默认模型'}（主对话 API：${route.mainSource || '未知'} / ${route.mainModel || '默认'}）`;
+        const presetText = presetRoute
+            ? (presetRoute.error
+                ? ` ｜ 预设注意：${presetRoute.error}`
+                : ` ｜ 对话补全预设：${presetRoute.label}`)
+            : '';
+        rwHint.textContent = `${modelText}${presetText}`;
     }
 
     function updateRewriterPromptStatusHeader(cfg = getSettings()) {
@@ -1614,7 +1645,22 @@ export function createWorkbenchUI({
                 rwList.dataset.optSig = listHtml;
             }
         }
-        updateRewriterRouteHint(route);
+        const presetRoute = getPresetRouting?.() || { presets: [], currentPreset: '', selected: '', promptsOnly: false, missing: false, label: '沿用正文当前预设', error: '' };
+        const rwPresetSel = q('rw_rewriter_preset');
+        if (rwPresetSel) {
+            const curHint = presetRoute.currentPreset ? `（当前：${presetRoute.currentPreset}）` : '';
+            const opts = [`<option value="">沿用正文当前对话补全预设${escapeHtml(curHint)}</option>`];
+            for (const name of presetRoute.presets || []) {
+                const tag = name === presetRoute.currentPreset ? '（当前正文）' : '';
+                opts.push(`<option value="${escapeHtml(name)}">${escapeHtml(name)}${tag}</option>`);
+            }
+            if (presetRoute.selected && !(presetRoute.presets || []).includes(presetRoute.selected)) {
+                opts.push(`<option value="${escapeHtml(presetRoute.selected)}">${escapeHtml(presetRoute.selected)}（已删除，请重选）</option>`);
+            }
+            setSelectOptionsIfChanged(rwPresetSel, opts.join(''), cfg.rewriterPreset || '');
+        }
+        setChk('rw_rewriter_preset_prompts_only', Boolean(cfg.rewriterPresetPromptsOnly));
+        updateRewriterRouteHint(route, presetRoute);
         renderRewriterPromptSection(cfg);
 
         // Deferred MVU extra-model parsing card
@@ -2723,6 +2769,16 @@ export function createWorkbenchUI({
             if (e.target.value !== trimmed) e.target.value = trimmed;
             onRoute({ model: trimmed });
             updateRewriterRouteHint();
+        });
+        on('rw_rewriter_preset', 'change', e => {
+            onPresetRoute?.({ rewriterPreset: e.target.value });
+            updateRewriterRouteHint();
+            renderOverview();
+        });
+        on('rw_rewriter_preset_prompts_only', 'change', e => {
+            onPresetRoute?.({ rewriterPresetPromptsOnly: e.target.checked });
+            updateRewriterRouteHint();
+            renderOverview();
         });
 
         // Rewriter extra prompt injection bindings

@@ -51,6 +51,11 @@ const {
     summarizeRewriterPromptStatus,
     toggleQuickCotSuppression,
 } = await import('../src/rewriter-prompt.js');
+const {
+    collectPresetFieldPairs,
+    createPresetRouting,
+    normalizeLegacyPresetFields,
+} = await import('../src/preset-routing.js');
 const { compareSemver } = await import('../src/updater.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
 const {
@@ -194,6 +199,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/mvu-defer.js',
         'src/database-defer.js',
         'src/rewriter-prompt.js',
+        'src/preset-routing.js',
         'src/diff-engine.js',
         'src/ai-analyzer.js',
         'src/builtin-prompts.js',
@@ -865,6 +871,155 @@ test('experienceMode normalizes cleanly, quick CoT toggle stays safe, and switch
     assert.ok(wbJs.includes('rw_easy_no_feedback_warn'));
     assert.ok(wbCss.includes('.rw-root[data-exp="easy"] .rw-pro-only'));
     assert.ok(wbCss.includes('.rw-exp-switch'));
+});
+
+console.log('\n17) Independent Chat Completion Preset Routing Tests');
+test('preset-routing isolates preset fields from connection fields, swaps cleanly, supports promptsOnly, and restores losslessly', () => {
+    const mockSettingsToUpdate = {
+        chat_completion_source: ['#chat_completion_source', 'chat_completion_source', false, true],
+        custom_url: ['#custom_api_url_text', 'custom_url', false, true],
+        claude_model: ['#model_claude_select', 'claude_model', false, true],
+        reverse_proxy: ['#openai_reverse_proxy', 'reverse_proxy', false, true],
+        custom_prompt_post_processing: ['#custom_prompt_post_processing', 'custom_prompt_post_processing', false, true],
+        temperature: ['#temp_openai', 'temp_openai', false, false],
+        openai_max_tokens: ['#openai_max_tokens', 'openai_max_tokens', false, false],
+        stream_openai: ['#stream_toggle', 'stream_openai', true, false],
+        prompts: ['', 'prompts', false, false],
+        prompt_order: ['', 'prompt_order', false, false],
+        assistant_prefill: ['#claude_assistant_prefill', 'assistant_prefill', false, false],
+        reasoning_effort: ['#openai_reasoning_effort', 'reasoning_effort', false, false],
+        extensions: ['#NULL_SELECTOR', 'extensions', false, false],
+    };
+
+    // Disjointness guarantee: zero connection/model keys, keeps custom_prompt_post_processing
+    const fullPairs = collectPresetFieldPairs(mockSettingsToUpdate, { promptsOnly: false });
+    const fullSettings = new Set(fullPairs.map(([, s]) => s));
+    assert.ok(!fullSettings.has('chat_completion_source'));
+    assert.ok(!fullSettings.has('custom_url'));
+    assert.ok(!fullSettings.has('claude_model'));
+    assert.ok(!fullSettings.has('reverse_proxy'));
+    assert.ok(fullSettings.has('custom_prompt_post_processing'));
+    assert.ok(fullSettings.has('prompts') && fullSettings.has('prompt_order') && fullSettings.has('temp_openai'));
+
+    const promptOnlyPairs = collectPresetFieldPairs(mockSettingsToUpdate, { promptsOnly: true });
+    const promptOnlySettings = new Set(promptOnlyPairs.map(([, s]) => s));
+    assert.ok(promptOnlySettings.has('prompts') && promptOnlySettings.has('prompt_order') && promptOnlySettings.has('assistant_prefill'));
+    assert.ok(!promptOnlySettings.has('temp_openai') && !promptOnlySettings.has('openai_max_tokens') && !promptOnlySettings.has('stream_openai'));
+
+    // Legacy preset key migration
+    const migrated = normalizeLegacyPresetFields({ names_in_completion: true, claude_use_sysprompt: true, image_inlining: true });
+    assert.equal(migrated.names_behavior, 2);
+    assert.equal(migrated.use_sysprompt, true);
+    assert.equal(migrated.media_inlining, true);
+
+    // Live swap & lossless restore test
+    const liveSettings = {
+        preset_settings_openai: '绘绘绘绘绘261130',
+        chat_completion_source: 'custom',
+        custom_url: 'https://rewriter.example/v1',
+        claude_model: 'claude-sonnet-4',
+        temp_openai: 0.95,
+        openai_max_tokens: 4096,
+        stream_openai: true,
+        prompts: [{ identifier: 'main', content: '正文原预设主提示词' }],
+        prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }],
+        assistant_prefill: '✿ 草稿本：',
+        reasoning_effort: 'high',
+        custom_prompt_post_processing: 'merge',
+        extensions: { fromMain: true },
+    };
+    const rewritePresetObj = {
+        temperature: 0.65,
+        openai_max_tokens: 6000,
+        stream_openai: true,
+        prompts: [{ identifier: 'main', content: '纯文笔重写专用预设主提示词' }],
+        prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }],
+        assistant_prefill: '',
+        reasoning_effort: 'low',
+        custom_prompt_post_processing: 'semi',
+        extensions: { fromRewrite: true },
+    };
+    let sanitizeCount = 0;
+    let renderCount = 0;
+    let saveCount = 0;
+    const mockCtx = {
+        mainApi: 'openai',
+        chatCompletionSettings: liveSettings,
+        saveSettingsDebounced: () => { saveCount++; },
+    };
+    const mockPm = {
+        getAllPresets: () => ['绘绘绘绘绘261130', '纯文笔重写预设'],
+        getSelectedPresetName: () => '绘绘绘绘绘261130',
+        getCompletionPresetByName: name => (name === '纯文笔重写预设' ? rewritePresetObj : (name === '绘绘绘绘绘261130' ? {} : null)),
+    };
+    const mockPromptMgr = {
+        sanitizeServiceSettings: () => {
+            sanitizeCount++;
+            // Simulate PromptManager mutating liveSettings.prompts in-place
+            liveSettings.prompts.push({ identifier: 'injected_marker', content: '' });
+        },
+        renderDebounced: () => { renderCount++; },
+    };
+
+    const pr = createPresetRouting({
+        getContext: () => mockCtx,
+        getPresetManager: () => mockPm,
+        settingsToUpdate: mockSettingsToUpdate,
+        getPromptManager: () => mockPromptMgr,
+    });
+
+    // Empty selection -> no-op
+    const noop = pr.acquire({ rewriterPreset: '' });
+    assert.equal(noop.active, false);
+    assert.equal(liveSettings.temp_openai, 0.95);
+
+    // Same preset as current -> no-op
+    const same = pr.acquire({ rewriterPreset: '绘绘绘绘绘261130' });
+    assert.equal(same.active, false);
+
+    // Full swap to different preset
+    const handle = pr.acquire({ rewriterPreset: '纯文笔重写预设', rewriterPresetPromptsOnly: false });
+    assert.equal(handle.active, true);
+    assert.equal(pr.isActive(), true);
+    assert.equal(liveSettings.temp_openai, 0.65);
+    assert.equal(liveSettings.openai_max_tokens, 6000);
+    assert.equal(liveSettings.assistant_prefill, '');
+    assert.equal(liveSettings.reasoning_effort, 'low');
+    assert.equal(liveSettings.custom_prompt_post_processing, 'semi');
+    assert.equal(liveSettings.prompts[0].content, '纯文笔重写专用预设主提示词');
+    // Connection & active preset name untouched!
+    assert.equal(liveSettings.preset_settings_openai, '绘绘绘绘绘261130');
+    assert.equal(liveSettings.custom_url, 'https://rewriter.example/v1');
+    assert.equal(liveSettings.claude_model, 'claude-sonnet-4');
+    // Source preset object not mutated by sanitizeServiceSettings!
+    assert.equal(rewritePresetObj.prompts.length, 1);
+
+    // Release restores exact original state & is idempotent
+    handle.release();
+    handle.release();
+    assert.equal(pr.isActive(), false);
+    assert.equal(liveSettings.temp_openai, 0.95);
+    assert.equal(liveSettings.openai_max_tokens, 4096);
+    assert.equal(liveSettings.assistant_prefill, '✿ 草稿本：');
+    assert.equal(liveSettings.reasoning_effort, 'high');
+    assert.equal(liveSettings.prompts[0].content, '正文原预设主提示词');
+    assert.equal(liveSettings.extensions.fromMain, true);
+    assert.ok(sanitizeCount >= 2 && renderCount === 1 && saveCount === 1);
+
+    // promptsOnly keeps main chat temperature / max_tokens while swapping prompts
+    liveSettings.prompts = [{ identifier: 'main', content: '正文原预设主提示词' }];
+    const pOnly = pr.acquire({ rewriterPreset: '纯文笔重写预设', rewriterPresetPromptsOnly: true });
+    assert.equal(pOnly.active, true);
+    assert.equal(liveSettings.prompts[0].content, '纯文笔重写专用预设主提示词');
+    assert.equal(liveSettings.temp_openai, 0.95);
+    assert.equal(liveSettings.openai_max_tokens, 4096);
+    pOnly.release();
+    assert.equal(liveSettings.prompts[0].content, '正文原预设主提示词');
+
+    // Missing preset throws cleanly & describe flags missing
+    const descMissing = pr.describe({ rewriterPreset: '已删除预设' });
+    assert.equal(descMissing.missing, true);
+    assert.throws(() => pr.acquire({ rewriterPreset: '已删除预设' }), /不存在或已被删除/);
 });
 
 console.log(`\nAll ${passed} tests passed!`);

@@ -1,5 +1,7 @@
 import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
+import { getPresetManager } from '../../../preset-manager.js';
+import { promptManager, settingsToUpdate } from '../../../openai.js';
 import { SWIPE_STATE } from '../../../constants.js';
 import { hasPendingFileAttachment } from '../../../chats.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
@@ -37,6 +39,7 @@ import {
     clearRewriterExtraPrompts,
     normalizeRewriterPromptSettings,
 } from './src/rewriter-prompt.js';
+import { createPresetRouting } from './src/preset-routing.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
     DEFAULT_FEEDBACK,
@@ -63,6 +66,12 @@ let status = '等待下一次生成';
 const subscriptions = [];
 const quickDrafts = new Map();
 const routing = createModelRouting();
+const presetRouting = createPresetRouting({
+    getContext,
+    getPresetManager,
+    settingsToUpdate,
+    getPromptManager: () => promptManager,
+});
 const streamGuard = createStaleStreamGuard();
 
 function defaultAuxCustomApi(temp = 0.5) {
@@ -107,6 +116,8 @@ export function normalizeSettings(raw) {
     }
     if (typeof target.profileId !== 'string') { target.profileId = ''; changed = true; }
     if (typeof target.model !== 'string') { target.model = ''; changed = true; }
+    if (typeof target.rewriterPreset !== 'string') { target.rewriterPreset = ''; changed = true; }
+    if (typeof target.rewriterPresetPromptsOnly !== 'boolean') { target.rewriterPresetPromptsOnly = false; changed = true; }
 
     if (ensureFeedbackLibrary(target, target.feedback === DEFAULT_FEEDBACK ? DEFAULT_FEEDBACK_NAME : undefined)) {
         changed = true;
@@ -927,6 +938,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
 
         job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
+        job.presetRoute = presetRouting.acquire({ ...settings() });
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
         const liveCtx = getContext();
         job.extraPromptPlan = buildRewriterPromptPlan(settings(), job.pipelineMode);
@@ -937,7 +949,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         });
         job.extraPromptArmed = Boolean(job.extraPromptPlan?.enabled);
         job.generating = true;
-        setStatus(`${isDual ? '阶段 2/2 正在重写' : (automatic ? '正在自动重写' : '正在重写')} · ${job.route.label}`);
+        const presetSuffix = job.presetRoute?.active ? ` · 预设：${job.presetRoute.label}` : '';
+        setStatus(`${isDual ? '阶段 2/2 正在重写' : (automatic ? '正在自动重写' : '正在重写')} · ${job.route.label}${presetSuffix}`);
         let last;
         try {
             if (job.inplace) last = await generateInplace(job);
@@ -947,6 +960,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         } finally {
             job.generationFinished = true;
             clearRewriterExtraPrompts(getContext(), job);
+            job.presetRoute?.release();
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
@@ -1058,6 +1072,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         job.criticAbort?.abort();
         clearInplacePrompts(job);
         clearRewriterExtraPrompts(getContext(), job);
+        job.presetRoute?.release();
         job.route?.release();
         job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
         showStaging();
@@ -1157,6 +1172,8 @@ export function enable() {
         onJump: jump,
         getRouting: () => routing.describe(settings()),
         onRoute: value => { Object.assign(settings(), value); saveSettings(); },
+        getPresetRouting: () => presetRouting.describe(settings()),
+        onPresetRoute: value => { Object.assign(settings(), value); saveSettings(); },
         onRefreshModels: signal => routing.refreshModels({ ...settings() }, signal),
         onMainProfile: id => { routing.setMainProfile(id); ui?.sync(); ui?.refresh(); },
         onMainModel: model => { routing.setMainModel(model); ui?.sync(); ui?.refresh(); },
@@ -1200,10 +1217,18 @@ export function enable() {
         events.CONNECTION_PROFILE_CREATED, events.CONNECTION_PROFILE_UPDATED,
         events.CONNECTION_PROFILE_DELETED, events.CONNECTION_PROFILE_LOADED,
         events.CHATCOMPLETION_MODEL_CHANGED, events.SETTINGS_UPDATED,
-        events.OAI_PRESET_CHANGED_AFTER, events.PRESET_CHANGED, events.CHARACTER_DELETED,
+        events.OAI_PRESET_CHANGED_AFTER, events.PRESET_CHANGED, events.PRESET_DELETED,
+        events.CHARACTER_DELETED,
     ]) {
         if (type) subscribe(type, () => { ui?.sync(); ui?.refresh(); });
     }
+    subscribe(events.PRESET_RENAMED, data => {
+        if (data?.apiId === 'openai' && data.oldName && settings().rewriterPreset === data.oldName) {
+            settings().rewriterPreset = String(data.newName || '');
+            saveSettings();
+        }
+        ui?.sync(); ui?.refresh();
+    });
     subscribe(events.CHARACTER_RENAMED, (oldAvatar, newAvatar) => {
         if (rebindCharacter(settings(), oldAvatar, newAvatar)) saveSettings();
         ui?.sync(); ui?.refresh();
@@ -1263,6 +1288,7 @@ export function enable() {
                 running.cancelled = true;
                 clearRewriterExtraPrompts(getContext(), running);
                 if (running.inplace) clearInplacePrompts(running);
+                running.presetRoute?.release();
                 running.timing.finishedAt ??= Date.now();
                 setStatus('已由其他生成流程接管');
             }
@@ -1348,11 +1374,13 @@ export function enable() {
                     else rememberStoppedFallback(job);
                     clearInplacePrompts(job);
                     clearRewriterExtraPrompts(getContext(), job);
+                    job.presetRoute?.release();
                     void getContext().saveChat().catch(error => console.error('[Auto Rewrite] Save stopped draft', error));
                 }
             } else {
                 job.cancelled = true;
                 clearRewriterExtraPrompts(getContext(), job);
+                job.presetRoute?.release();
             }
         }
         markStaging(running);
@@ -1369,6 +1397,7 @@ export function enable() {
                 running.cancelled = true;
                 running.criticAbort?.abort();
                 clearRewriterExtraPrompts(getContext(), running);
+                running.presetRoute?.release();
                 running.timing.finishedAt ??= Date.now();
             }
             setStatus('上下文已切换，等待下一次生成');
@@ -1388,6 +1417,7 @@ export function enable() {
             running.cancelled = true;
             running.criticAbort?.abort();
             clearRewriterExtraPrompts(getContext(), running);
+            running.presetRoute?.release();
             running.timing.finishedAt ??= Date.now();
             showStaging();
         }
@@ -1422,6 +1452,8 @@ export function disable() {
         job.criticAbort?.abort();
         clearInplacePrompts(job);
         clearRewriterExtraPrompts(getContext(), job);
+        job.presetRoute?.release();
+        job.route?.release();
         if (job.generating) getContext().stopGeneration();
     }
     const ctx = getContext();
