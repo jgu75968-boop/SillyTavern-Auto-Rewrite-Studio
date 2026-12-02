@@ -198,6 +198,7 @@ export function normalizeSettings(raw) {
     }
     const uiDefaults = {
         theme: 'ink',
+        experienceMode: 'pro',
         showTopbarButton: false,
         showFloatingOrb: true,
         orbPos: null,
@@ -207,6 +208,10 @@ export function normalizeSettings(raw) {
     };
     for (const [k, v] of Object.entries(uiDefaults)) {
         if (target.ui[k] === undefined) { target.ui[k] = v; changed = true; }
+    }
+    if (target.ui.experienceMode !== 'easy' && target.ui.experienceMode !== 'pro') {
+        target.ui.experienceMode = 'pro';
+        changed = true;
     }
     // Migrate legacy v4.0-alpha theme names to Editorial Ink themes
     if (target.ui.theme === 'studio' || target.ui.theme === 'slate') {
@@ -941,6 +946,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {
             job.generationFinished = true;
+            clearRewriterExtraPrompts(getContext(), job);
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
@@ -1244,7 +1250,7 @@ export function enable() {
             }
             if (type === 'quiet') {
                 clearRewriterExtraPrompts(getContext(), running);
-            } else if (running.generating && options?.automatic_trigger) {
+            } else if (!running.inplace && running.generating && options?.automatic_trigger) {
                 const curCtx = getContext();
                 applyRewriterExtensionPrompts(curCtx, running, type || 'normal', {
                     fallbackTailToInChat: curCtx.mainApi !== 'openai',
@@ -1255,6 +1261,8 @@ export function enable() {
             }
             if (!running.generating || !options?.automatic_trigger) {
                 running.cancelled = true;
+                clearRewriterExtraPrompts(getContext(), running);
+                if (running.inplace) clearInplacePrompts(running);
                 running.timing.finishedAt ??= Date.now();
                 setStatus('已由其他生成流程接管');
             }
@@ -1344,6 +1352,7 @@ export function enable() {
                 }
             } else {
                 job.cancelled = true;
+                clearRewriterExtraPrompts(getContext(), job);
             }
         }
         markStaging(running);
@@ -1359,6 +1368,7 @@ export function enable() {
             if (running) {
                 running.cancelled = true;
                 running.criticAbort?.abort();
+                clearRewriterExtraPrompts(getContext(), running);
                 running.timing.finishedAt ??= Date.now();
             }
             setStatus('上下文已切换，等待下一次生成');
@@ -1377,6 +1387,7 @@ export function enable() {
         if (running && getContext().chat[Number(id)] !== running.feedback) {
             running.cancelled = true;
             running.criticAbort?.abort();
+            clearRewriterExtraPrompts(getContext(), running);
             running.timing.finishedAt ??= Date.now();
             showStaging();
         }

@@ -15,7 +15,7 @@ registerHooks({
 });
 
 import { computeTextDiff, extractProse, summarizeChangesForAI, tokenizeText } from '../src/diff-engine.js';
-import { escapeHtml, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
+import { escapeHtml, normalizeExperienceMode, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
 const {
     findTurnUserInput,
     gatherCriticContext,
@@ -49,6 +49,7 @@ const {
     createEntryFromTemplate,
     normalizeRewriterPromptSettings,
     summarizeRewriterPromptStatus,
+    toggleQuickCotSuppression,
 } = await import('../src/rewriter-prompt.js');
 const { compareSemver } = await import('../src/updater.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
@@ -826,6 +827,44 @@ test('applyTailRewriterPrompts appends after preset CoT, strips trailing assista
     // Static check: workbench-ui protects rewriter prompt list inputs from background sync focus theft
     const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
     assert.ok(wbJs.includes('rw_rwprompt_list') && wbJs.includes('listEl.contains(shadowRoot.activeElement)'));
+});
+
+console.log('\n16) Easy ("奶人") vs Pro ("高手") Mode Tests');
+test('experienceMode normalizes cleanly, quick CoT toggle stays safe, and switcher sits beside auto-rewrite', () => {
+    assert.equal(normalizeExperienceMode(undefined), 'pro');
+    assert.equal(normalizeExperienceMode('invalid'), 'pro');
+    assert.equal(normalizeExperienceMode('easy'), 'easy');
+    assert.equal(normalizeExperienceMode('pro'), 'pro');
+
+    // Quick toggle enables default skip_cot entry + prefill strip even if user had emptied entries
+    const cfg = { pipelineMode: 'dual', rewriterPrompt: { enabled: false, stripTrailingPrefill: false, entries: [] } };
+    assert.equal(toggleQuickCotSuppression(cfg, true), true);
+    assert.equal(cfg.rewriterPrompt.enabled, true);
+    assert.equal(cfg.rewriterPrompt.stripTrailingPrefill, true);
+    assert.equal(buildRewriterPromptPlan(cfg, 'dual').entries.length, 1);
+
+    // Turning off preserves entries and disables plan completely (including stripTrailingPrefill)
+    assert.equal(toggleQuickCotSuppression(cfg, false), false);
+    assert.equal(cfg.rewriterPrompt.enabled, false);
+    assert.equal(cfg.rewriterPrompt.entries.length, 1);
+    assert.equal(buildRewriterPromptPlan(cfg, 'dual').enabled, false);
+    assert.equal(buildRewriterPromptPlan(cfg, 'dual').stripTrailingPrefill, false);
+
+    // Static lifecycle & UI contracts
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    assert.ok(idxJs.includes('job.generationFinished = true;\n            clearRewriterExtraPrompts(getContext(), job);'), 'extra prompts must clear immediately after generation before finishMvu');
+    assert.ok(idxJs.includes('!running.inplace && running.generating && options?.automatic_trigger'), 'fallback re-arm must not fire for unexpected inplace generations');
+
+    const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+    const wbCss = fs.readFileSync(path.join(rootDir, 'workbench.css'), 'utf8');
+    const switchIdx = wbJs.indexOf('id="rw_exp_switch"');
+    const autoIdx = wbJs.indexOf('id="rw_auto_toggle"');
+    assert.ok(switchIdx > 0 && autoIdx > switchIdx && (autoIdx - switchIdx) < 600, 'rw_exp_switch must sit beside rw_auto_toggle');
+    assert.ok(wbJs.includes('data-exp-mode="easy"') && wbJs.includes('data-exp-mode="pro"'));
+    assert.ok(wbJs.includes('rw_easy_home_card') && wbJs.includes('rw-pro-only') && wbJs.includes('rw-easy-only'));
+    assert.ok(wbJs.includes('rw_easy_no_feedback_warn'));
+    assert.ok(wbCss.includes('.rw-root[data-exp="easy"] .rw-pro-only'));
+    assert.ok(wbCss.includes('.rw-exp-switch'));
 });
 
 console.log(`\nAll ${passed} tests passed!`);

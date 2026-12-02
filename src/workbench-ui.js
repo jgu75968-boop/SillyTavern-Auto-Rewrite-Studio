@@ -26,6 +26,7 @@ import {
     escapeHtml,
     formatDuration,
     formatTimeShort,
+    normalizeExperienceMode,
     parseRewritePlanBlock,
     renderDiffHtml,
     renderRewritePlanMarkdown,
@@ -42,6 +43,7 @@ import { detectEcosystemCompat, inspectCriticPayloadBudget } from './critic-engi
 import {
     createEntryFromTemplate,
     summarizeRewriterPromptStatus,
+    toggleQuickCotSuppression,
 } from './rewriter-prompt.js';
 
 const VERSION = CURRENT_VERSION;
@@ -56,9 +58,9 @@ const THEMES = [
 ];
 
 const TAB_META = {
-    overview: { title: '审校工作室概览', sub: '查看当前流水线模式、各模型通道状态与实时生效的修改意见' },
-    models: { title: '流水线与模型配置', sub: '自由切换一体化重写或双模型分离模式（独立审稿模型 → 重写模型）' },
-    diff: { title: '多版本逐字对比与 AI 审析', sub: '对比初稿、二版、三版等任意版本字级增删，并调用 AI 评析改写质量' },
+    overview: { title: '审校工作室概览', sub: '查看当前流水线模式、各模型通道状态与实时生效的修改意见', easySub: '奶人模式 · 选好模型/API 即可直接重写（复杂参数已自动托管）' },
+    models: { title: '流水线与模型配置', sub: '自由切换一体化重写或双模型分离模式（独立审稿模型 → 重写模型）', easySub: '奶人模式 · 只需配置这里用到的模型 API 即可使用' },
+    diff: { title: '多版本逐字对比与 AI 审析', sub: '对比初稿、二版、三版等任意版本字级增删，并调用 AI 评析改写质量', easySub: '奶人模式 · 对比初稿与重写稿正文差异' },
     promptlab: { title: '提示词迭代工坊', sub: '根据对比发现的不足，让 AI 诊断并优化修改意见或审稿提示词（支持 Diff 与回滚）' },
     library: { title: '修改意见条目仓库', sub: '多条目顺序组合，支持常驻与按预设 / 角色自动匹配，导入导出 JSON' },
     history: { title: '审校历史与界面外观', sub: '回溯历次重写的审稿批注与耗时，定制工作台主题与悬浮球' },
@@ -109,7 +111,7 @@ function guardEditableArrowKeys(root) {
 
 function renderWorkbenchMarkup() {
     return `
-<div class="rw-root" id="rw_root" data-theme="ink">
+<div class="rw-root" id="rw_root" data-theme="ink" data-exp="pro">
   <button type="button" class="rw-orb" id="rw_orb" title="点击打开墨韵审校工作台 · 按住可自由拖动位置" style="display:none;">
     <span class="rw-orb-glyph">校</span>
     <span class="rw-orb-update-badge" id="rw_orb_update_badge"></span>
@@ -138,6 +140,10 @@ function renderWorkbenchMarkup() {
           </div>
 
           <div class="rw-head-controls">
+            <div class="rw-exp-switch" id="rw_exp_switch" role="group" aria-label="工作台模式切换">
+              <button type="button" class="rw-exp-btn" data-exp-mode="easy" title="奶人模式（傻瓜模式）：隐藏高级调参，只需配好 API 即可直接用">奶人模式</button>
+              <button type="button" class="rw-exp-btn is-active" data-exp-mode="pro" title="高手模式：展开全部提示词工坊、修改意见仓库与精细参数">高手模式</button>
+            </div>
             <label class="rw-auto-pill" title="每次新生成回复后自动执行一轮重写">
               <span class="rw-dot" id="rw_auto_dot"></span>
               <span id="rw_auto_text">自动重写</span>
@@ -153,19 +159,89 @@ function renderWorkbenchMarkup() {
         </div>
 
         <nav class="rw-pill-nav" id="rw_nav" aria-label="工作区导航">
-          <button type="button" class="rw-nav-pill is-active" data-tab="overview">${ICONS.overview}<span>工作室概览</span></button>
-          <button type="button" class="rw-nav-pill" data-tab="models">${ICONS.models}<span>流水线与模型</span><span class="rw-nav-badge" id="rw_badge_mode">一体化</span></button>
-          <button type="button" class="rw-nav-pill" data-tab="diff">${ICONS.diff}<span>版本对比 / AI审析</span></button>
-          <button type="button" class="rw-nav-pill" data-tab="promptlab">${ICONS.promptlab}<span>提示词工坊</span></button>
-          <button type="button" class="rw-nav-pill" data-tab="library">${ICONS.library}<span>修改意见仓库</span><span class="rw-nav-badge" id="rw_badge_lib">0</span></button>
-          <button type="button" class="rw-nav-pill" data-tab="history">${ICONS.history}<span>审校历史与外观</span></button>
+          <button type="button" class="rw-nav-pill is-active" data-tab="overview">${ICONS.overview}<span id="rw_tab_label_overview">工作室概览</span></button>
+          <button type="button" class="rw-nav-pill" data-tab="models">${ICONS.models}<span id="rw_tab_label_models">流水线与模型</span><span class="rw-nav-badge" id="rw_badge_mode">一体化</span></button>
+          <button type="button" class="rw-nav-pill rw-pro-only" data-tab="diff">${ICONS.diff}<span>版本对比 / AI审析</span></button>
+          <button type="button" class="rw-nav-pill rw-pro-only" data-tab="promptlab">${ICONS.promptlab}<span>提示词工坊</span></button>
+          <button type="button" class="rw-nav-pill rw-pro-only" data-tab="library">${ICONS.library}<span>修改意见仓库</span><span class="rw-nav-badge" id="rw_badge_lib">0</span></button>
+          <button type="button" class="rw-nav-pill rw-pro-only" data-tab="history">${ICONS.history}<span>审校历史与外观</span></button>
         </nav>
       </header>
 
       <main class="rw-body">
           <!-- TAB 1: 概览 -->
           <section class="rw-page is-active" data-page="overview">
-            <div class="rw-card">
+            <!-- 奶人模式极简主页 -->
+            <div class="rw-card rw-easy-hero rw-easy-only" id="rw_easy_home_card">
+              <div class="rw-card-head">
+                <div>
+                  <div class="rw-card-title">奶人模式 · 配好 API 就能直接用</div>
+                  <div class="rw-card-desc">修改意见、上下文桥接与变量兼容已全部自动托管，无需复杂调参。</div>
+                </div>
+                <span class="rw-pill rw-pill-ok" id="rw_easy_mode_pill">一体化</span>
+              </div>
+
+              <div class="rw-easy-steps">
+                <div class="rw-easy-step">
+                  <div class="rw-easy-step-head">
+                    <span class="rw-easy-step-title"><span class="rw-easy-num">1</span>选择重写方式</span>
+                    <span class="rw-card-desc" style="margin:0;">新手推荐双模型先挑刺再写；想省额度选一体化</span>
+                  </div>
+                  <div class="rw-mode-grid">
+                    <button type="button" class="rw-mode-card" id="rw_easy_mode_unified" data-easy-pipe="unified">
+                      <div class="rw-mode-head">
+                        <span class="rw-mode-name">一体化（单模型直接改）</span>
+                        <span class="rw-pill">省额度</span>
+                      </div>
+                      <div class="rw-mode-desc">只用 1 个模型直接重写，配好重写模型（或留空用当前主 API）就能用。</div>
+                    </button>
+                    <button type="button" class="rw-mode-card" id="rw_easy_mode_dual" data-easy-pipe="dual">
+                      <div class="rw-mode-head">
+                        <span class="rw-mode-name">双模型（先审稿再重写）</span>
+                        <span class="rw-pill rw-pill-accent">效果更好</span>
+                      </div>
+                      <div class="rw-mode-desc">第 1 个模型专门挑毛病，第 2 个模型专心写文笔。</div>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="rw-easy-step">
+                  <div class="rw-easy-step-head">
+                    <span class="rw-easy-step-title"><span class="rw-easy-num">2</span>当前模型 / API 状态</span>
+                    <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_easy_goto_api_btn">去配置 API →</button>
+                  </div>
+                  <div class="rw-easy-api-row" id="rw_easy_critic_row">
+                    <span class="rw-easy-api-label">审稿模型（阶段 1 挑错）</span>
+                    <span class="rw-easy-api-val" id="rw_easy_critic_val">-</span>
+                  </div>
+                  <div class="rw-easy-api-row">
+                    <span class="rw-easy-api-label">重写模型（阶段 2 写正文）</span>
+                    <span class="rw-easy-api-val" id="rw_easy_rewriter_val">-</span>
+                  </div>
+                </div>
+
+                <div class="rw-easy-step">
+                  <div class="rw-easy-step-head">
+                    <span class="rw-easy-step-title"><span class="rw-easy-num">3</span>常用快捷开关</span>
+                  </div>
+                  ${makeSwitchRow('rw_easy_auto_toggle', '每次生成新回复后自动重写', '打开后无需手动点按钮，每轮回复落楼自动重修一版')}
+                  ${makeSwitchRow('rw_easy_skip_cot_toggle', '重写时跳过原预设思维链 / 草稿本（防重复输出）', '只对重写阶段生效，不影响首轮正常对话；避免重写再吐一遍 <thinking>')}
+                </div>
+              </div>
+
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-primary" id="rw_easy_rewrite_btn">立即重写最新回复</button>
+                <button type="button" class="rw-btn rw-btn-ok" id="rw_easy_reuse_btn" style="display:none;">跳过审稿 · 直接复用上次审稿重写</button>
+                <button type="button" class="rw-btn" id="rw_easy_switch_pro_btn">切到高手模式（全功能）</button>
+              </div>
+              <div class="rw-easy-banner" id="rw_easy_no_feedback_warn" style="display:none; border-color:rgba(240,101,101,0.45); background:var(--rw-danger-soft);">
+                <span>检测到当前一体化模式未启用任何修改意见条目，点击右侧可一键恢复默认规则。</span>
+                <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_easy_restore_feedback_btn">恢复默认修改意见</button>
+              </div>
+              <div class="rw-card-desc" id="rw_easy_status_line">当前状态：等待下一次生成</div>
+            </div>
+
+            <div class="rw-card rw-pro-only">
               <div class="rw-grid-3">
                 <div class="rw-stat-box">
                   <span class="rw-stat-label">当前流水线模式</span>
@@ -190,7 +266,7 @@ function renderWorkbenchMarkup() {
               <div class="rw-row" id="rw_ov_compat_pills"></div>
             </div>
 
-            <div class="rw-card" id="rw_ov_saved_critique_card" style="display:none;">
+            <div class="rw-card rw-pro-only" id="rw_ov_saved_critique_card" style="display:none;">
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">已暂存的独立审稿意见（免重跑第一轮）</div>
@@ -211,7 +287,7 @@ function renderWorkbenchMarkup() {
               </details>
             </div>
 
-            <div class="rw-card">
+            <div class="rw-card rw-pro-only">
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">当前生效的修改意见组合</div>
@@ -253,13 +329,16 @@ function renderWorkbenchMarkup() {
 
             <!-- 阶段 1: 独立审稿模型 -->
             <div class="rw-card" id="rw_critic_card">
+              <div class="rw-easy-banner rw-easy-only">
+                <span><b>奶人指引：</b>双模型第 1 步 · 选好用来「挑错审稿」的模型并点右侧测试连通，其余审稿参数已自动优化。</span>
+              </div>
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">阶段 1 · 独立审稿模型（Critic）</div>
                   <div class="rw-card-desc">在双模型分离模式下，此模型负责阅读前文、角色卡与初稿，输出具体修改清单。不污染主对话。</div>
                 </div>
                 <div class="rw-row">
-                  <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_budget_btn">预览审稿输入体量（零消耗）</button>
+                  <button type="button" class="rw-btn rw-btn-sm rw-pro-only" id="rw_critic_budget_btn">预览审稿输入体量（零消耗）</button>
                   <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_test_btn">测试审稿模型连通</button>
                 </div>
               </div>
@@ -293,7 +372,7 @@ function renderWorkbenchMarkup() {
                     </div>
                   </div>
                 </div>
-                <div class="rw-grid-3">
+                <div class="rw-grid-3 rw-critic-custom-row3">
                   <div class="rw-field">
                     <label for="rw_critic_model">模型名称</label>
                     <div class="rw-input-group">
@@ -302,7 +381,7 @@ function renderWorkbenchMarkup() {
                       <button type="button" class="rw-btn rw-btn-sm" id="rw_critic_fetch_btn">拉取模型</button>
                     </div>
                   </div>
-                  <div class="rw-field">
+                  <div class="rw-field rw-pro-only">
                     <label for="rw_critic_effort">Reasoning Effort（可选）</label>
                     <select id="rw_critic_effort" class="rw-select">
                       <option value="">默认 / 不传</option>
@@ -311,13 +390,14 @@ function renderWorkbenchMarkup() {
                       <option value="high">high</option>
                     </select>
                   </div>
-                  <div class="rw-field">
+                  <div class="rw-field rw-pro-only">
                     <label for="rw_critic_temp">温度 (Temperature)</label>
                     <input type="number" id="rw_critic_temp" class="rw-input" min="0" max="2" step="0.05" />
                   </div>
                 </div>
               </div>
 
+              <div class="rw-pro-only" style="display:flex; flex-direction:column; gap:12px;">
               <div class="rw-grid-2">
                 <div class="rw-field">
                   <label for="rw_critic_turns">审稿前文参考轮数（不含本轮玩家输入，本轮必发）</label>
@@ -378,6 +458,7 @@ function renderWorkbenchMarkup() {
                   </div>
                 </div>
               </details>
+              </div>
             </div>
 
             <!-- 阶段 2: 重写执行模型 -->
@@ -403,7 +484,7 @@ function renderWorkbenchMarkup() {
               <div class="rw-card-desc" id="rw_rewriter_route_hint"></div>
 
               <!-- 重写阶段额外注入提示词 -->
-              <div class="rw-inj-section">
+              <div class="rw-inj-section rw-pro-only">
                 <div class="rw-row-between">
                   <div>
                     <div class="rw-card-title" style="font-size:14px;">正文模型额外注入提示词（仅重写阶段临时生效）</div>
@@ -426,8 +507,15 @@ function renderWorkbenchMarkup() {
               </div>
             </div>
 
+            <div class="rw-easy-banner rw-easy-only">
+              <span>API 配置完直接就能开写啦！留空「重写专用连接配置」会默认沿用你当前主对话的模型。</span>
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_easy_back_home_btn">返回极简主页 →</button>
+              </div>
+            </div>
+
             <!-- 重写后置联动：MVU 额外模型解析 & 数据库自动更新 -->
-            <div class="rw-card">
+            <div class="rw-card rw-pro-only">
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">重写后置联动（初稿跳过 · 重写完再触发）</div>
@@ -455,7 +543,7 @@ function renderWorkbenchMarkup() {
             </div>
 
             <!-- AI 对比与提示词优化模型 -->
-            <div class="rw-card">
+            <div class="rw-card rw-pro-only">
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">AI 版本对比 & 提示词优化模型（Analyzer）</div>
@@ -509,6 +597,13 @@ function renderWorkbenchMarkup() {
 
           <!-- TAB 3: 版本对比与 AI 审析 -->
           <section class="rw-page" data-page="diff">
+            <div class="rw-easy-banner rw-easy-only">
+              <span>当前处于「奶人模式」，为你展示初稿与重写版的逐字对比。想用 AI 盲审评析可切到高手模式。</span>
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_easy_diff_back_btn">返回极简主页</button>
+                <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_easy_diff_pro_btn">切到高手模式</button>
+              </div>
+            </div>
             <div class="rw-card">
               <div class="rw-row-between">
                 <div class="rw-field rw-diff-floor-field">
@@ -565,7 +660,7 @@ function renderWorkbenchMarkup() {
             </div>
 
             <!-- AI 深度对比评估 -->
-            <div class="rw-card">
+            <div class="rw-card rw-pro-only">
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">AI 深度对比评析（反位置偏见盲审）</div>
@@ -953,6 +1048,26 @@ export function createWorkbenchUI({
         if (sel && sel.value !== theme.id) sel.value = theme.id;
     }
 
+    function applyExperienceMode(mode) {
+        const exp = normalizeExperienceMode(mode);
+        const root = q('rw_root');
+        if (root) root.dataset.exp = exp;
+        const isEasy = exp === 'easy';
+
+        q('rw_exp_switch')?.querySelectorAll('.rw-exp-btn').forEach(btn => {
+            btn.classList.toggle('is-active', btn.dataset.expMode === exp);
+        });
+
+        const ovLabel = q('rw_tab_label_overview');
+        if (ovLabel) ovLabel.textContent = isEasy ? '极简主页' : '工作室概览';
+        const modLabel = q('rw_tab_label_models');
+        if (modLabel) modLabel.textContent = isEasy ? '配置 API' : '流水线与模型';
+
+        const sub = q('rw_stage_sub');
+        const meta = TAB_META[activeTab] || TAB_META.overview;
+        if (sub) sub.textContent = isEasy ? (meta.easySub || meta.sub) : meta.sub;
+    }
+
     function isMobileViewport() {
         const vw = window.visualViewport?.width || window.innerWidth || 1024;
         const vh = window.visualViewport?.height || window.innerHeight || 768;
@@ -972,6 +1087,10 @@ export function createWorkbenchUI({
 
     function switchTab(tab) {
         if (!TAB_META[tab]) tab = 'overview';
+        const exp = normalizeExperienceMode(getSettings().ui?.experienceMode);
+        if (exp === 'easy' && ['promptlab', 'library', 'history'].includes(tab)) {
+            tab = 'overview';
+        }
         activeTab = tab;
         shadowRoot?.querySelectorAll('.rw-nav-pill').forEach(btn => {
             btn.classList.toggle('is-active', btn.dataset.tab === tab);
@@ -986,7 +1105,10 @@ export function createWorkbenchUI({
             nav.scrollTo({ left: Math.max(0, targetLeft), behavior: 'smooth' });
         }
         const sub = q('rw_stage_sub');
-        if (sub) sub.textContent = TAB_META[tab].sub;
+        if (sub) {
+            const meta = TAB_META[tab];
+            sub.textContent = exp === 'easy' ? (meta.easySub || meta.sub) : meta.sub;
+        }
 
         if (tab === 'overview') renderOverview();
         else if (tab === 'models') renderModelsTab();
@@ -998,7 +1120,12 @@ export function createWorkbenchUI({
 
     function openWorkbench(tab = null, opts = {}) {
         ensureShadowWorkbench();
-        if (tab) activeTab = tab;
+        const exp = normalizeExperienceMode(getSettings().ui?.experienceMode);
+        if (tab) {
+            activeTab = tab;
+        } else if (exp === 'easy' && !['overview', 'models'].includes(activeTab)) {
+            activeTab = 'overview';
+        }
         if (opts.floorIndex != null) {
             diffState.floorIndex = opts.floorIndex;
             diffState.baseSwipe = opts.baseSwipe ?? 0;
@@ -1261,6 +1388,37 @@ export function createWorkbenchUI({
         if (preview) {
             preview.textContent = composed.text || '（无生效修改意见，请前往「修改意见仓库」启用至少一条条目）';
         }
+
+        // Easy ("奶人") mode summary card sync
+        const easyModePill = q('rw_easy_mode_pill');
+        if (easyModePill) easyModePill.textContent = isDual ? '双模型（先审后写）' : '一体化（单模型）';
+        q('rw_easy_mode_unified')?.classList.toggle('is-selected', !isDual);
+        q('rw_easy_mode_dual')?.classList.toggle('is-selected', isDual);
+        const easyCriticRow = q('rw_easy_critic_row');
+        if (easyCriticRow) easyCriticRow.style.display = isDual ? '' : 'none';
+        const easyCriticVal = q('rw_easy_critic_val');
+        if (easyCriticVal) easyCriticVal.textContent = describeAuxConfig(cfg.critic);
+        const easyRewriterVal = q('rw_easy_rewriter_val');
+        if (easyRewriterVal) {
+            easyRewriterVal.textContent = route.error || `${route.label} · ${route.model || '沿用主对话默认模型'}`;
+        }
+        const easyAuto = q('rw_easy_auto_toggle');
+        if (easyAuto) easyAuto.checked = Boolean(cfg.auto);
+        const easySkipCot = q('rw_easy_skip_cot_toggle');
+        if (easySkipCot) easySkipCot.checked = Boolean(cfg.rewriterPrompt?.enabled);
+        const easyStatus = q('rw_easy_status_line');
+        if (easyStatus) easyStatus.textContent = `当前状态：${v.status}`;
+        const easyNoFb = q('rw_easy_no_feedback_warn');
+        if (easyNoFb) easyNoFb.style.display = (!isDual && composed.entries.length === 0) ? 'flex' : 'none';
+        const easyReuseBtn = q('rw_easy_reuse_btn');
+        if (easyReuseBtn) {
+            const sc = isDual ? v.savedCritique : null;
+            easyReuseBtn.style.display = sc ? '' : 'none';
+            easyReuseBtn.disabled = v.busy || v.waiting || !v.canRewrite;
+            if (sc) {
+                easyReuseBtn.textContent = sc.stage2Failed ? '复用审稿 · 直接重试重写' : '跳过审稿 · 直接执行重写';
+            }
+        }
     }
 
     // ========== TAB 2: MODELS & PIPELINE ==========
@@ -1399,8 +1557,11 @@ export function createWorkbenchUI({
     function renderModelsTab() {
         const cfg = getSettings();
         const isDual = cfg.pipelineMode === 'dual';
+        const isEasy = normalizeExperienceMode(cfg.ui?.experienceMode) === 'easy';
         q('rw_mode_unified')?.classList.toggle('is-selected', !isDual);
         q('rw_mode_dual')?.classList.toggle('is-selected', isDual);
+        const criticCard = q('rw_critic_card');
+        if (criticCard) criticCard.style.display = (isEasy && !isDual) ? 'none' : '';
 
         // Critic config
         const c = cfg.critic;
@@ -2279,10 +2440,85 @@ export function createWorkbenchUI({
             refresh();
         });
 
+        // Experience mode switch (奶人模式 vs 高手模式) right beside auto-rewrite
+        const setExperienceMode = nextMode => {
+            const cfg = getSettings();
+            const exp = normalizeExperienceMode(nextMode);
+            if (cfg.ui.experienceMode === exp) return;
+            cfg.ui.experienceMode = exp;
+            saveSettings();
+            applyExperienceMode(exp);
+            if (exp === 'easy' && !['overview', 'models'].includes(activeTab)) {
+                switchTab('overview');
+            } else {
+                sync();
+                switchTab(activeTab);
+            }
+            globalThis.toastr?.info(
+                exp === 'easy'
+                    ? '已切换至「奶人模式」：隐藏复杂参数，配好 API 即可直接用。'
+                    : '已切换至「高手模式」：已展开全部高级设置与工具页签。',
+                '墨韵审校',
+            );
+        };
+        q('rw_exp_switch')?.querySelectorAll('[data-exp-mode]').forEach(btn => {
+            btn.addEventListener('click', () => setExperienceMode(btn.dataset.expMode));
+        });
+
         // Header & Overview actions
         const triggerRewrite = () => { closeWorkbench(); void onRewrite(); };
         on('rw_head_rewrite_btn', 'click', triggerRewrite);
         on('rw_ov_rewrite_btn', 'click', triggerRewrite);
+        on('rw_easy_rewrite_btn', 'click', triggerRewrite);
+        on('rw_easy_reuse_btn', 'click', () => {
+            closeWorkbench();
+            void onReuseCritiqueRewrite?.();
+        });
+        on('rw_easy_goto_api_btn', 'click', () => switchTab('models'));
+        on('rw_easy_back_home_btn', 'click', () => switchTab('overview'));
+        on('rw_easy_diff_back_btn', 'click', () => switchTab('overview'));
+        on('rw_easy_switch_pro_btn', 'click', () => setExperienceMode('pro'));
+        on('rw_easy_diff_pro_btn', 'click', () => setExperienceMode('pro'));
+        on('rw_easy_restore_feedback_btn', 'click', () => {
+            onRestoreBuiltins?.();
+            const cfg = getSettings();
+            const unifiedEntry = (cfg.feedbackEntries || []).find(e => (e.scope === 'unified' || e.scope === 'both') && String(e.content || '').trim());
+            if (unifiedEntry) {
+                unifiedEntry.enabled = true;
+                unifiedEntry.always = true;
+                saveSettings();
+                onLibraryChange?.();
+            }
+            renderOverview();
+            globalThis.toastr?.success('已恢复并启用默认修改意见。');
+        });
+        on('rw_easy_auto_toggle', 'change', e => {
+            onAuto(e.target.checked);
+            sync();
+            refresh();
+        });
+        on('rw_easy_skip_cot_toggle', 'change', e => {
+            const cfg = getSettings();
+            toggleQuickCotSuppression(cfg, e.target.checked);
+            saveSettings();
+            renderOverview();
+            renderModelsTab();
+            globalThis.toastr?.info(
+                e.target.checked
+                    ? '已开启：重写时自动跳过原预设思维链 / 草稿本。'
+                    : '已关闭：重写时恢复跟随原预设输出格式。',
+            );
+        });
+        for (const id of ['rw_easy_mode_unified', 'rw_easy_mode_dual']) {
+            on(id, 'click', e => {
+                const mode = e.currentTarget.dataset.easyPipe;
+                getSettings().pipelineMode = mode;
+                saveSettings();
+                sync();
+                renderOverview();
+                refresh();
+            });
+        }
         on('rw_ov_toggle_mode_btn', 'click', () => {
             const cfg = getSettings();
             cfg.pipelineMode = cfg.pipelineMode === 'dual' ? 'unified' : 'dual';
@@ -2982,6 +3218,8 @@ export function createWorkbenchUI({
 
         const autoToggle = q('rw_auto_toggle');
         if (autoToggle) autoToggle.checked = active;
+        const easyAutoToggle = q('rw_easy_auto_toggle');
+        if (easyAutoToggle) easyAutoToggle.checked = active;
         const autoDot = q('rw_auto_dot');
         if (autoDot) autoDot.classList.toggle('is-on', active);
         const autoText = q('rw_auto_text');
@@ -3508,6 +3746,7 @@ export function createWorkbenchUI({
         if (disposed) return;
         const cfg = getSettings();
         applyTheme(cfg.ui.theme);
+        applyExperienceMode(cfg.ui.experienceMode);
         syncOrbVisibility(cfg.ui.showFloatingOrb !== false);
         syncTopBarButton(Boolean(cfg.ui.showTopbarButton));
         syncEntryIndicators();
@@ -3526,6 +3765,7 @@ export function createWorkbenchUI({
 
         const cfg = getSettings();
         applyTheme(cfg.ui.theme);
+        applyExperienceMode(cfg.ui.experienceMode);
         syncTopBarButton(Boolean(cfg.ui.showTopbarButton));
         syncOrbVisibility(cfg.ui.showFloatingOrb !== false);
         injectWandMenuEntry();

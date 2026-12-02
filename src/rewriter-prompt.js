@@ -129,6 +129,31 @@ export function normalizeRewriterPromptSettings(target) {
     return changed;
 }
 
+export function toggleQuickCotSuppression(settings, enabled) {
+    if (!settings || typeof settings !== 'object') return false;
+    normalizeRewriterPromptSettings(settings);
+    const rp = settings.rewriterPrompt;
+    const next = Boolean(enabled);
+    rp.enabled = next;
+    if (next) {
+        rp.stripTrailingPrefill = true;
+        const mode = settings.pipelineMode === 'dual' ? 'dual' : 'unified';
+        const hasMatch = rp.entries.some(e => entryMatchesPipeline(e, mode));
+        if (!hasMatch) {
+            const existing = rp.entries.find(e => e.id === 'rw-inj-default-skip-cot') || rp.entries[0];
+            if (existing && String(existing.content || '').trim()) {
+                existing.enabled = true;
+                if (existing.scope !== 'both' && existing.scope !== mode) existing.scope = 'both';
+            } else {
+                const seeded = createEntryFromTemplate('skip_cot');
+                seeded.id = 'rw-inj-default-skip-cot';
+                rp.entries.unshift(seeded);
+            }
+        }
+    }
+    return rp.enabled;
+}
+
 export function entryMatchesPipeline(entry, pipelineMode = 'unified') {
     if (!entry || !entry.enabled) return false;
     if (!String(entry.content || '').trim()) return false;

@@ -1,3 +1,9 @@
+export const EXPERIENCE_MODES = ['easy', 'pro'];
+
+export function normalizeExperienceMode(mode) {
+    return mode === 'easy' ? 'easy' : 'pro';
+}
+
 export function escapeHtml(str) {
     return String(str ?? '')
         .replace(/&/g, '&amp;')
