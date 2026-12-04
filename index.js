@@ -424,8 +424,10 @@ function getRevisionHistory() {
                 automatic: Boolean(v.revision.automatic),
                 stopped: Boolean(v.revision.stopped),
                 timing: v.revision.timing || null,
-                sourceSwipe: v.revision.sourceSwipe ?? 0,
-                originalSwipe: v.revision.originalSwipe ?? 0,
+                // Chat files may be imported from others: coerce to numbers before
+                // these reach HTML attributes in the history tab.
+                sourceSwipe: Number(v.revision.sourceSwipe) || 0,
+                originalSwipe: Number(v.revision.originalSwipe) || 0,
                 preview: v.text.replace(/\s+/g, ' ').slice(0, 120),
             });
         }
@@ -643,6 +645,11 @@ function cancelOngoingJob() {
         setStatus('已取消独立审稿');
     } else if (running.generating) {
         getContext().stopGeneration?.();
+    } else if (!running.generationFinished) {
+        // e.g. still waiting for the MVU parse window: nothing to stop yet,
+        // so mark the job cancelled and let waitMvuWindow() bail out.
+        running.cancelled = true;
+        setStatus('已取消重写');
     }
 }
 
@@ -960,6 +967,10 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         } finally {
             job.generationFinished = true;
             clearRewriterExtraPrompts(getContext(), job);
+            // Restore the model/connection route together with the preset, before
+            // the (possibly long) MVU wait and commit: otherwise the preset
+            // release's debounced settings save persists the rewrite connection.
+            job.route?.release();
             job.presetRoute?.release();
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;

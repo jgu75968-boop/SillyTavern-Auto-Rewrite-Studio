@@ -311,6 +311,15 @@ await (async () => {
         assert.ok(handoff.includes('初稿正文内容。'));
         assert.ok(handoff.includes('台词再自然点'));
 
+        // `$` sequences and literal placeholders inside values must be kept verbatim
+        const tricky = buildRewriteInstructionFromCritique({
+            critique: '把「$&」和 $\' 改掉，别动 {{draft}}',
+            draftText: '初稿',
+            userInput: '',
+            handoffTemplate: '意见：{{critique}}\n初稿：{{draft}}',
+        });
+        assert.ok(tricky.includes('把「$&」和 $\' 改掉，别动 {{draft}}'), 'handoff must not expand $ patterns or re-substitute placeholders');
+
         assert.equal(compareSemver('4.6.0', '4.5.1'), 1);
 
         // Verify zero truncation when maxInputChars === 0 on very long messages & char cards

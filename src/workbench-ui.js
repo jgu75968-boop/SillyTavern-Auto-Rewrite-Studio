@@ -2335,7 +2335,7 @@ export function createWorkbenchUI({
                   <span class="rw-row">
                     <span class="rw-pill ${r.pipelineMode === 'dual' ? 'rw-pill-accent' : ''}">${r.pipelineMode === 'dual' ? '双模型审校' : '一体化'}</span>
                     <span class="rw-pill">耗时 ${escapeHtml(elapsed)}</span>
-                    <button type="button" class="rw-btn rw-btn-sm" data-goto-diff="${r.floorIndex}" data-orig="${r.originalSwipe}" data-target="${r.swipeId}">对比此版</button>
+                    <button type="button" class="rw-btn rw-btn-sm" data-goto-diff="${Number(r.floorIndex) || 0}" data-orig="${Number(r.originalSwipe) || 0}" data-target="${Number(r.swipeId) || 0}">对比此版</button>
                   </span>
                 </summary>
                 <div class="rw-details-body">
@@ -2528,7 +2528,11 @@ export function createWorkbenchUI({
         on('rw_easy_restore_feedback_btn', 'click', () => {
             onRestoreBuiltins?.();
             const cfg = getSettings();
-            const unifiedEntry = (cfg.feedbackEntries || []).find(e => (e.scope === 'unified' || e.scope === 'both') && String(e.content || '').trim());
+            // Only touch the built-in default entry; a user's own entry may be bound
+            // to a specific preset/character and must not be forced to global.
+            const entries = cfg.feedbackEntries || [];
+            const unifiedEntry = entries.find(e => e.builtinKey === 'unified_default' && String(e.content || '').trim())
+                || entries.find(e => e.builtinKey && (e.scope === 'unified' || e.scope === 'both') && String(e.content || '').trim());
             if (unifiedEntry) {
                 unifiedEntry.enabled = true;
                 unifiedEntry.always = true;
