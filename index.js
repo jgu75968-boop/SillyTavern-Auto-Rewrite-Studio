@@ -33,6 +33,10 @@ import {
     triggerDatabaseUpdate,
 } from './src/database-defer.js';
 import {
+    createStoryOracleBridge,
+    inspectStoryOracleStatus,
+} from './src/story-oracle-defer.js';
+import {
     applyRewriterExtensionPrompts,
     applyTailRewriterPrompts,
     buildRewriterPromptPlan,
@@ -60,6 +64,7 @@ let cycle;
 let pending;
 let running;
 let scheduler;
+let storyOracleBridge;
 let sequence = 0;
 let mvuReadyAt = 0;
 let status = '等待下一次生成';
@@ -144,6 +149,10 @@ export function normalizeSettings(raw) {
     }
     if (typeof target.deferDatabaseUpdate !== 'boolean') {
         target.deferDatabaseUpdate = false;
+        changed = true;
+    }
+    if (typeof target.deferStoryOracleDiagnose !== 'boolean') {
+        target.deferStoryOracleDiagnose = false;
         changed = true;
     }
 
@@ -1158,6 +1167,7 @@ export function enable() {
         getView: view,
         getMvuExtraStatus: () => inspectMvuExtraStatus(getContext()),
         getDatabaseUpdateStatus: () => inspectDatabaseUpdateStatus(),
+        getStoryOracleStatus: () => inspectStoryOracleStatus(getContext()),
         getMultiVersionFloors,
         getRevisionHistory,
         savePromptSnapshot,
@@ -1207,8 +1217,26 @@ export function enable() {
     ui.install();
     registerSlashCommands(ctx);
 
+    storyOracleBridge = createStoryOracleBridge({
+        getContext,
+        isEnabled: () => Boolean(settings().deferStoryOracleDiagnose),
+        isSingleChat,
+        isMvuDeferred: () => Boolean(running?.mvuDeferred || settings().deferMvuExtraAnalysis),
+        isRewritingNow: id => Boolean(
+            running
+            && running.generating
+            && !running.cancelled
+            && !running.stopRequested
+            && running.stage === 'rewrite'
+            && running.inplace
+            && Number(id) === running.index,
+        ),
+    });
+    storyOracleBridge.install(ctx);
+
     subscribe(events.APP_READY, () => {
         suppressLegacyAutoRewrite(true);
+        storyOracleBridge?.ensureOrder(getContext());
         ui?.install();
         void recoverInterrupted();
     });
@@ -1235,6 +1263,7 @@ export function enable() {
     });
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
         if (dryRun) return;
+        storyOracleBridge?.ensureOrder(getContext());
         if (mvuBusy()) {
             if (running?.inplace) clearInplacePrompts(running);
             clearRewriterExtraPrompts(getContext(), running);
@@ -1457,6 +1486,8 @@ export function disable() {
         if (job.generating) getContext().stopGeneration();
     }
     const ctx = getContext();
+    storyOracleBridge?.dispose(ctx);
+    storyOracleBridge = null;
     for (const [type, handler] of subscriptions.splice(0)) ctx.eventSource.removeListener(type, handler);
     $(document).off('.autoRewriteComposer');
     ui?.dispose();

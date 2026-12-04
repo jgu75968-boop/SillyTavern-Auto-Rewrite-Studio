@@ -56,6 +56,10 @@ const {
     createPresetRouting,
     normalizeLegacyPresetFields,
 } = await import('../src/preset-routing.js');
+const {
+    createStoryOracleBridge,
+    inspectStoryOracleStatus,
+} = await import('../src/story-oracle-defer.js');
 const { compareSemver } = await import('../src/updater.js');
 const { composedFeedback, ensureFeedbackLibrary } = await import('../feedback-library.js');
 const {
@@ -200,6 +204,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/database-defer.js',
         'src/rewriter-prompt.js',
         'src/preset-routing.js',
+        'src/story-oracle-defer.js',
         'src/diff-engine.js',
         'src/ai-analyzer.js',
         'src/builtin-prompts.js',
@@ -1021,5 +1026,136 @@ test('preset-routing isolates preset fields from connection fields, swaps cleanl
     assert.equal(descMissing.missing, true);
     assert.throws(() => pr.acquire({ rewriterPreset: '已删除预设' }), /不存在或已被删除/);
 });
+
+console.log('\n18) Story Oracle (故事神谕) Auto-Diagnose Deferral Tests');
+await (async () => {
+    const makeEmitter = () => {
+        const events = {};
+        return {
+            on(ev, fn) { (events[ev] ||= []).push(fn); },
+            makeFirst(ev, fn) {
+                const list = (events[ev] ||= []);
+                const i = list.indexOf(fn);
+                if (i > -1) list.splice(i, 1);
+                list.unshift(fn);
+            },
+            makeLast(ev, fn) {
+                const list = (events[ev] ||= []);
+                const i = list.indexOf(fn);
+                if (i > -1) list.splice(i, 1);
+                list.push(fn);
+            },
+            removeListener(ev, fn) {
+                const list = events[ev];
+                if (!list) return;
+                const i = list.indexOf(fn);
+                if (i > -1) list.splice(i, 1);
+            },
+            async emit(ev, ...args) {
+                const list = (events[ev] || []).slice();
+                for (const fn of list) {
+                    try { await fn(...args); } catch { /* ST EventEmitter catches per listener */ }
+                }
+            },
+            listeners: ev => (events[ev] || []).slice(),
+        };
+    };
+
+    // 1. Status inspection states: no_so -> need_enable_auto -> ready
+    assert.equal(inspectStoryOracleStatus({ extensionSettings: {} }, { api: null, doc: null }).state, 'no_so');
+    const soSettings = { autoDiagnoseEnabled: false, autoDiagnoseDelayMs: 600 };
+    const fakeApi = { context: { getSettings: () => soSettings } };
+    const emitter = makeEmitter();
+    const mockCtx = {
+        eventSource: emitter,
+        eventTypes: { MESSAGE_RECEIVED: 'message_received' },
+        extensionSettings: { storyOracle: soSettings },
+        groupId: null,
+        characterId: 0,
+        chat: [
+            { is_user: true, mes: '你好' },
+            { is_user: false, mes: '一版初稿' },
+        ],
+    };
+    assert.equal(inspectStoryOracleStatus(mockCtx, { api: fakeApi, doc: null }).state, 'need_enable_auto');
+    soSettings.autoDiagnoseEnabled = true;
+    assert.equal(inspectStoryOracleStatus(mockCtx, { api: fakeApi, doc: null }).state, 'ready');
+
+    // 2. Simulate Story Oracle's real MESSAGE_RECEIVED listener registered BEFORE our plugin
+    const diagRuns = [];
+    emitter.on('message_received', (id, type) => {
+        if (type === 'first_message') return;
+        const s = fakeApi.context.getSettings();
+        if (!s.autoDiagnoseEnabled) return;
+        diagRuns.push({ id, type, delaySeen: s.autoDiagnoseDelayMs });
+    });
+    // Also register a throwing listener in the middle to verify failsafe restoration
+    emitter.on('message_received', () => { throw new Error('unrelated plugin error'); });
+
+    let bridgeEnabled = false;
+    let rewritingNow = false;
+    let mvuDeferred = false;
+    const bridge = createStoryOracleBridge({
+        getContext: () => mockCtx,
+        isEnabled: () => bridgeEnabled,
+        isSingleChat: ctx => !ctx.groupId && ctx.characterId != null,
+        isRewritingNow: id => rewritingNow && id === 1,
+        isMvuDeferred: () => mvuDeferred,
+        getApi: () => fakeApi,
+    });
+    bridge.install(mockCtx);
+
+    // 3. When disabled (default), initial draft triggers Story Oracle normally (zero interference)
+    await emitter.emit('message_received', 1, 'normal');
+    assert.equal(diagRuns.length, 1);
+    assert.equal(soSettings.autoDiagnoseEnabled, true);
+
+    // 4. Enable deferral: initial draft (1st version) MUST be suppressed, and flag MUST restore immediately
+    bridgeEnabled = true;
+    rewritingNow = false;
+    await emitter.emit('message_received', 1, 'normal');
+    assert.equal(diagRuns.length, 1, 'Initial draft must NOT trigger Story Oracle auto-diagnosis');
+    assert.equal(soSettings.autoDiagnoseEnabled, true, 'autoDiagnoseEnabled must immediately restore to true');
+    assert.equal(bridge.getStats().suppressed, 1);
+
+    // 5. Rewritten 2nd version arrives: MUST pass through with safe settle delay floor, then restore original delay
+    rewritingNow = true;
+    mvuDeferred = false;
+    await emitter.emit('message_received', 1, 'swipe');
+    assert.equal(diagRuns.length, 2, 'Rewritten 2nd version must trigger Story Oracle auto-diagnosis');
+    assert.equal(diagRuns[1].delaySeen, 1500);
+    assert.equal(soSettings.autoDiagnoseDelayMs, 600, 'Original autoDiagnoseDelayMs must restore immediately');
+
+    // 6. With deferred MVU also enabled, safe delay floor rises to 1800ms
+    mvuDeferred = true;
+    await emitter.emit('message_received', 1, 'swipe');
+    assert.equal(diagRuns.length, 3);
+    assert.equal(diagRuns[2].delaySeen, 1800);
+    assert.equal(soSettings.autoDiagnoseDelayMs, 600);
+
+    // 7. Group chat is untouched (not single-chat rewrite scope)
+    rewritingNow = false;
+    mockCtx.groupId = 'grp-1';
+    await emitter.emit('message_received', 1, 'normal');
+    assert.equal(diagRuns.length, 4, 'Group chat must not be suppressed');
+    mockCtx.groupId = null;
+
+    // 8. Re-ordering keeps our hooks strictly first and last even if another listener joins later
+    const lateListener = () => {};
+    emitter.on('message_received', lateListener);
+    bridge.ensureOrder(mockCtx);
+    const listAfter = emitter.listeners('message_received');
+    assert.notEqual(listAfter[0], lateListener);
+    assert.notEqual(listAfter[listAfter.length - 1], lateListener);
+
+    // 9. Dispose removes both hooks cleanly
+    const countBeforeDispose = emitter.listeners('message_received').length;
+    bridge.dispose(mockCtx);
+    assert.equal(emitter.listeners('message_received').length, countBeforeDispose - 2);
+    assert.equal(soSettings.autoDiagnoseEnabled, true);
+
+    console.log('  [PASS] story-oracle-defer suppresses 1st draft cleanly, allows 2nd rewrite with safe delay, and restores losslessly');
+    passed++;
+})();
 
 console.log(`\nAll ${passed} tests passed!`);

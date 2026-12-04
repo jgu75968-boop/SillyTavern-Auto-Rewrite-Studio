@@ -230,6 +230,9 @@ function renderWorkbenchMarkup() {
                   </div>
                   ${makeSwitchRow('rw_easy_auto_toggle', '每次生成新回复后自动重写', '打开后无需手动点按钮，每轮回复落楼自动重修一版')}
                   ${makeSwitchRow('rw_easy_skip_cot_toggle', '重写时跳过原预设思维链 / 草稿本（防重复输出）', '只对重写阶段生效，不影响首轮正常对话；避免重写再吐一遍 <thinking>')}
+                  <div id="rw_easy_so_wrap" style="display:none;">
+                    ${makeSwitchRow('rw_easy_so_toggle', '故事神谕：跳过初稿，仅在重写（二版）出稿时自动诊断', '保持故事神谕勾选「每条新回复自动诊断」即可，出初稿自动静默跳过、不用手动取消，二版落地再诊断一次')}
+                  </div>
                 </div>
               </div>
 
@@ -525,12 +528,12 @@ function renderWorkbenchMarkup() {
               </div>
             </div>
 
-            <!-- 重写后置联动：MVU 额外模型解析 & 数据库自动更新 -->
+            <!-- 重写后置联动：MVU 额外模型解析 / 数据库自动更新 / 故事神谕自动诊断 -->
             <div class="rw-card rw-pro-only">
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">重写后置联动（初稿跳过 · 重写完再触发）</div>
-                  <div class="rw-card-desc">避免 MVU 额外模型解析或数据库插件在初版正文和重写正文上各跑一次；按需开启，未启用相关插件时自动待机。</div>
+                  <div class="rw-card-desc">避免 MVU 额外模型解析、数据库插件或故事神谕自动诊断在初版正文和重写正文上各跑一次；按需开启，未启用相关插件时自动待机。</div>
                 </div>
               </div>
 
@@ -550,6 +553,15 @@ function renderWorkbenchMarkup() {
                 </div>
                 ${makeSwitchRow('rw_defer_db_update', '重写完成后自动触发数据库更新（初版 → 重写 → 数据库填表）', '配合在数据库设置中关闭「自动更新」：初稿落地不重复填表，重写正文落楼后自动静默调用 AutoCardUpdaterAPI.triggerUpdate()')}
                 <div class="rw-card-desc" id="rw_defer_db_status_desc"></div>
+              </div>
+
+              <div class="rw-field" style="padding-top:10px; border-top:1px solid var(--rw-line);">
+                <div class="rw-row-between">
+                  <label>故事神谕（Story Oracle）自动诊断联动</label>
+                  <span class="rw-pill" id="rw_defer_so_status_pill">未开启</span>
+                </div>
+                ${makeSwitchRow('rw_defer_so_diagnose', '仅在重写（二版）出稿时触发故事神谕自动诊断（初稿静默跳过）', '保持故事神谕内勾选「每条新回复自动诊断」不动即可：初稿一版到达时自动静默屏蔽诊断（无需手动取消），待二版重写落楼后精准放行诊断一次')}
+                <div class="rw-card-desc" id="rw_defer_so_status_desc"></div>
               </div>
             </div>
 
@@ -949,6 +961,7 @@ export function createWorkbenchUI({
     getView,
     getMvuExtraStatus,
     getDatabaseUpdateStatus,
+    getStoryOracleStatus,
     getMultiVersionFloors,
     getRevisionHistory,
     savePromptSnapshot,
@@ -1343,14 +1356,24 @@ export function createWorkbenchUI({
         if (statusLine) statusLine.textContent = `当前状态：${v.status}`;
 
         const compatBox = q('rw_ov_compat_pills');
+        const soStatus = getStoryOracleStatus?.() || { loaded: false, state: 'no_so', autoDiagnoseEnabled: false, message: '' };
         if (compatBox) {
             const eco = detectEcosystemCompat();
             const rwpStatus = summarizeRewriterPromptStatus(cfg, cfg.pipelineMode);
+            const soPillTone = soStatus.loaded
+                ? (cfg.deferStoryOracleDiagnose && soStatus.state === 'need_enable_auto' ? 'rw-pill-danger' : 'rw-pill-ok')
+                : '';
+            const soPillText = !soStatus.loaded
+                ? '故事神谕：未检测到'
+                : (cfg.deferStoryOracleDiagnose
+                    ? (soStatus.state === 'ready' ? '故事神谕：仅二版诊断' : '故事神谕：待开自动诊断')
+                    : '故事神谕：已连接');
             const tags = [
                 `<span class="rw-pill ${eco.mvu ? 'rw-pill-ok' : ''}">MVU 变量：${eco.mvu ? '已连接' : '未启用'}</span>`,
                 `<span class="rw-pill ${eco.baibai ? 'rw-pill-ok' : ''}">柏宝书：${eco.baibai ? '已连接' : '未检测到'}</span>`,
                 `<span class="rw-pill ${eco.qqj ? 'rw-pill-ok' : ''}">千千结：${eco.qqj ? '已连接' : '未检测到'}</span>`,
                 `<span class="rw-pill ${eco.acu ? 'rw-pill-ok' : ''}">数据库：${eco.acu ? '已连接' : '未检测到'}</span>`,
+                `<span class="rw-pill ${soPillTone}">${soPillText}</span>`,
             ];
             if (presetRoute.selected) {
                 const pTone = presetRoute.missing ? 'rw-pill-danger' : (presetRoute.active ? 'rw-pill-ok' : 'rw-pill-info');
@@ -1431,6 +1454,10 @@ export function createWorkbenchUI({
         if (easyAuto) easyAuto.checked = Boolean(cfg.auto);
         const easySkipCot = q('rw_easy_skip_cot_toggle');
         if (easySkipCot) easySkipCot.checked = Boolean(cfg.rewriterPrompt?.enabled);
+        const easySoWrap = q('rw_easy_so_wrap');
+        if (easySoWrap) easySoWrap.style.display = (soStatus.loaded || cfg.deferStoryOracleDiagnose) ? '' : 'none';
+        const easySoToggle = q('rw_easy_so_toggle');
+        if (easySoToggle) easySoToggle.checked = Boolean(cfg.deferStoryOracleDiagnose);
         const easyStatus = q('rw_easy_status_line');
         if (easyStatus) easyStatus.textContent = `当前状态：${v.status}`;
         const easyNoFb = q('rw_easy_no_feedback_warn');
@@ -1720,6 +1747,34 @@ export function createWorkbenchUI({
                 dbPill.className = 'rw-pill rw-pill-info';
                 dbPill.textContent = '自动待机';
                 dbDesc.textContent = dst.message;
+            }
+        }
+
+        // Deferred Story Oracle auto-diagnose card
+        const deferSoOn = Boolean(cfg.deferStoryOracleDiagnose);
+        setChk('rw_defer_so_diagnose', deferSoOn);
+        const soPill = q('rw_defer_so_status_pill');
+        const soDesc = q('rw_defer_so_status_desc');
+        if (soPill && soDesc) {
+            const sst = getStoryOracleStatus?.() || { loaded: false, state: 'no_so', autoDiagnoseEnabled: false, message: '未检测到故事神谕插件' };
+            if (!deferSoOn) {
+                soPill.className = 'rw-pill';
+                soPill.textContent = sst.loaded ? '未开启（已检测到故事神谕）' : '未开启';
+                soDesc.textContent = sst.loaded
+                    ? '检测到故事神谕：如需「出初稿不诊断、只在重写二版出稿时自动诊断」，请打开上方开关（并保持故事神谕内勾选「每条新回复自动诊断」）。'
+                    : '未安装或未启用故事神谕插件时保持关闭即可。';
+            } else if (sst.state === 'ready') {
+                soPill.className = 'rw-pill rw-pill-ok';
+                soPill.textContent = '已就绪 · 初稿跳过 / 二版诊断';
+                soDesc.textContent = sst.message;
+            } else if (sst.state === 'need_enable_auto') {
+                soPill.className = 'rw-pill rw-pill-danger';
+                soPill.textContent = '待开启故事神谕「自动诊断」';
+                soDesc.textContent = sst.message;
+            } else {
+                soPill.className = 'rw-pill rw-pill-info';
+                soPill.textContent = '自动待机';
+                soDesc.textContent = sst.message;
             }
         }
 
@@ -2555,6 +2610,17 @@ export function createWorkbenchUI({
                     : '已关闭：重写时恢复跟随原预设输出格式。',
             );
         });
+        on('rw_easy_so_toggle', 'change', e => {
+            getSettings().deferStoryOracleDiagnose = e.target.checked;
+            saveSettings();
+            renderOverview();
+            renderModelsTab();
+            globalThis.toastr?.info(
+                e.target.checked
+                    ? '已开启故事神谕适配：初稿将静默跳过自动诊断，仅在二版重写落楼时自动诊断。'
+                    : '已关闭故事神谕适配，恢复默认行为。',
+            );
+        });
         for (const id of ['rw_easy_mode_unified', 'rw_easy_mode_dual']) {
             on(id, 'click', e => {
                 const mode = e.currentTarget.dataset.easyPipe;
@@ -2898,6 +2964,12 @@ export function createWorkbenchUI({
         on('rw_defer_db_update', 'change', e => {
             getSettings().deferDatabaseUpdate = e.target.checked;
             saveSettings();
+            renderModelsTab();
+        });
+        on('rw_defer_so_diagnose', 'change', e => {
+            getSettings().deferStoryOracleDiagnose = e.target.checked;
+            saveSettings();
+            renderOverview();
             renderModelsTab();
         });
         on('rw_rewriter_refresh_btn', 'click', async e => {
