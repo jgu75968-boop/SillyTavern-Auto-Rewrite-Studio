@@ -2390,7 +2390,7 @@ export function createWorkbenchUI({
                   <span class="rw-row">
                     <span class="rw-pill ${r.pipelineMode === 'dual' ? 'rw-pill-accent' : ''}">${r.pipelineMode === 'dual' ? '双模型审校' : '一体化'}</span>
                     <span class="rw-pill">耗时 ${escapeHtml(elapsed)}</span>
-                    <button type="button" class="rw-btn rw-btn-sm" data-goto-diff="${r.floorIndex}" data-orig="${r.originalSwipe}" data-target="${r.swipeId}">对比此版</button>
+                    <button type="button" class="rw-btn rw-btn-sm" data-goto-diff="${Number(r.floorIndex) || 0}" data-orig="${Number(r.originalSwipe) || 0}" data-target="${Number(r.swipeId) || 0}">对比此版</button>
                   </span>
                 </summary>
                 <div class="rw-details-body">
@@ -2583,7 +2583,26 @@ export function createWorkbenchUI({
         on('rw_easy_restore_feedback_btn', 'click', () => {
             onRestoreBuiltins?.();
             const cfg = getSettings();
-            const unifiedEntry = (cfg.feedbackEntries || []).find(e => (e.scope === 'unified' || e.scope === 'both') && String(e.content || '').trim());
+            const defaults = getDefaults?.() || {};
+            const entries = Array.isArray(cfg.feedbackEntries) ? cfg.feedbackEntries : (cfg.feedbackEntries = []);
+            const hasText = e => Boolean(String(e?.content || '').trim());
+            let unifiedEntry = entries.find(e => e.builtinKey === 'unified_default' && hasText(e))
+                // Legacy v3.5.1 migrated default entry has no builtinKey; only touch unbound entries matching default name
+                || entries.find(e => !e.builtinKey && e.name === defaults.DEFAULT_FEEDBACK_NAME && hasText(e)
+                    && !(e.presets?.length) && !(e.characters?.length))
+                || entries.find(e => e.builtinKey && (e.scope === 'unified' || e.scope === 'both') && hasText(e));
+            if (!unifiedEntry && defaults.DEFAULT_FEEDBACK) {
+                unifiedEntry = normalizeEntry({
+                    name: defaults.DEFAULT_FEEDBACK_NAME || '默认修改意见',
+                    content: defaults.DEFAULT_FEEDBACK,
+                    scope: 'unified',
+                    order: 1,
+                    enabled: true,
+                    always: true,
+                    builtinKey: 'unified_default',
+                });
+                entries.unshift(unifiedEntry);
+            }
             if (unifiedEntry) {
                 unifiedEntry.enabled = true;
                 unifiedEntry.always = true;

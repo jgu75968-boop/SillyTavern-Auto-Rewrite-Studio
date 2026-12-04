@@ -516,13 +516,16 @@ export function buildRewriteInstructionFromCritique({
         : '';
 
     const tpl = String(handoffTemplate || DEFAULT_DUAL_HANDOFF_TEMPLATE);
-    let out = tpl
-        .replace(/\{\{critique\}\}/g, cleanCritique)
-        .replace(/\{\{draft\}\}/g, cleanDraft)
-        .replace(/\{\{userInput\}\}/g, cleanInput)
-        .replace(/\{\{quickBlock\}\}/g, quickBlock)
-        .replace(/\{\{quickFeedback\}\}/g, quickText?.trim() || '')
-        .replace(/\{\{baseFeedback\}\}/g, baseFeedback?.trim() || '');
+    const values = {
+        critique: cleanCritique,
+        draft: cleanDraft,
+        userInput: cleanInput,
+        quickBlock,
+        quickFeedback: quickText?.trim() || '',
+        baseFeedback: baseFeedback?.trim() || '',
+    };
+    let out = tpl.replace(/\{\{(critique|draft|userInput|quickBlock|quickFeedback|baseFeedback)\}\}/g,
+        (_, key) => values[key]);
 
     if (!tpl.includes('{{critique}}')) {
         out = `${out.trim()}\n\n【独立审稿意见】\n${cleanCritique}`;

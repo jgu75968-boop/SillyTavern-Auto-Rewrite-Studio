@@ -316,6 +316,15 @@ await (async () => {
         assert.ok(handoff.includes('初稿正文内容。'));
         assert.ok(handoff.includes('台词再自然点'));
 
+        // `$` patterns and literal placeholders inside critique/draft must stay verbatim
+        const tricky = buildRewriteInstructionFromCritique({
+            critique: '把「$&」和 $\' 改掉，别动 {{draft}}',
+            draftText: '初稿',
+            userInput: '',
+            handoffTemplate: '意见：{{critique}}\n初稿：{{draft}}',
+        });
+        assert.ok(tricky.includes('把「$&」和 $\' 改掉，别动 {{draft}}'), 'handoff must not expand $ patterns or re-substitute placeholders');
+
         assert.equal(compareSemver('4.6.0', '4.5.1'), 1);
 
         // Verify zero truncation when maxInputChars === 0 on very long messages & char cards
@@ -1025,6 +1034,26 @@ test('preset-routing isolates preset fields from connection fields, swaps cleanl
     const descMissing = pr.describe({ rewriterPreset: '已删除预设' });
     assert.equal(descMissing.missing, true);
     assert.throws(() => pr.acquire({ rewriterPreset: '已删除预设' }), /不存在或已被删除/);
+
+    // Preset lacking prompt_order must still snapshot and restore prompt_order when sanitize mutates it
+    const noOrderPreset = { prompts: [{ identifier: 'other_only', content: 'x' }] };
+    const origGetPreset = mockPm.getCompletionPresetByName;
+    const origSanitize = mockPromptMgr.sanitizeServiceSettings;
+    mockPm.getCompletionPresetByName = name => (name === '无序预设' ? noOrderPreset : origGetPreset(name));
+    mockPromptMgr.sanitizeServiceSettings = () => {
+        // Faithfully mirror PromptManager: prune prompt_order items missing from current liveSettings.prompts
+        const ids = new Set((liveSettings.prompts || []).map(p => p.identifier));
+        for (const group of liveSettings.prompt_order || []) {
+            group.order = (group.order || []).filter(item => ids.has(item.identifier));
+        }
+    };
+    const origOrderBefore = structuredClone(liveSettings.prompt_order);
+    const noOrderHandle = pr.acquire({ rewriterPreset: '无序预设' });
+    assert.equal(liveSettings.prompt_order[0].order.length, 0);
+    noOrderHandle.release();
+    assert.deepEqual(liveSettings.prompt_order, origOrderBefore, 'prompt_order must restore even if target preset omitted it');
+    mockPm.getCompletionPresetByName = origGetPreset;
+    mockPromptMgr.sanitizeServiceSettings = origSanitize;
 });
 
 console.log('\n18) Story Oracle (故事神谕) Auto-Diagnose Deferral Tests');

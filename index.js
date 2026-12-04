@@ -433,8 +433,8 @@ function getRevisionHistory() {
                 automatic: Boolean(v.revision.automatic),
                 stopped: Boolean(v.revision.stopped),
                 timing: v.revision.timing || null,
-                sourceSwipe: v.revision.sourceSwipe ?? 0,
-                originalSwipe: v.revision.originalSwipe ?? 0,
+                sourceSwipe: Number(v.revision.sourceSwipe) || 0,
+                originalSwipe: Number(v.revision.originalSwipe) || 0,
                 preview: v.text.replace(/\s+/g, ' ').slice(0, 120),
             });
         }
@@ -652,6 +652,10 @@ function cancelOngoingJob() {
         setStatus('已取消独立审稿');
     } else if (running.generating) {
         getContext().stopGeneration?.();
+    } else if (!running.generationFinished) {
+        // Still waiting for MVU parse window before generation starts
+        running.cancelled = true;
+        setStatus('已取消重写');
     }
 }
 
@@ -969,6 +973,9 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         } finally {
             job.generationFinished = true;
             clearRewriterExtraPrompts(getContext(), job);
+            // Release connection route before presetRoute triggers saveSettingsDebounced()
+            // so MVU waiting periods never persist temporary rewrite connection settings.
+            job.route?.release();
             job.presetRoute?.release();
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
@@ -1317,6 +1324,7 @@ export function enable() {
                 running.cancelled = true;
                 clearRewriterExtraPrompts(getContext(), running);
                 if (running.inplace) clearInplacePrompts(running);
+                running.route?.release();
                 running.presetRoute?.release();
                 running.timing.finishedAt ??= Date.now();
                 setStatus('已由其他生成流程接管');
@@ -1403,12 +1411,14 @@ export function enable() {
                     else rememberStoppedFallback(job);
                     clearInplacePrompts(job);
                     clearRewriterExtraPrompts(getContext(), job);
+                    job.route?.release();
                     job.presetRoute?.release();
                     void getContext().saveChat().catch(error => console.error('[Auto Rewrite] Save stopped draft', error));
                 }
             } else {
                 job.cancelled = true;
                 clearRewriterExtraPrompts(getContext(), job);
+                job.route?.release();
                 job.presetRoute?.release();
             }
         }
@@ -1426,6 +1436,7 @@ export function enable() {
                 running.cancelled = true;
                 running.criticAbort?.abort();
                 clearRewriterExtraPrompts(getContext(), running);
+                running.route?.release();
                 running.presetRoute?.release();
                 running.timing.finishedAt ??= Date.now();
             }
@@ -1446,6 +1457,7 @@ export function enable() {
             running.cancelled = true;
             running.criticAbort?.abort();
             clearRewriterExtraPrompts(getContext(), running);
+            running.route?.release();
             running.presetRoute?.release();
             running.timing.finishedAt ??= Date.now();
             showStaging();

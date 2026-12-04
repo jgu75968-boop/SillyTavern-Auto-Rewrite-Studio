@@ -284,6 +284,11 @@ export function createPresetRouting({
             live[settingKey] = structuredClone(preset[presetKey]);
         }
 
+        // Always snapshot both prompts and prompt_order before sanitizeServiceSettings(),
+        // which splices orphaned order entries in-place when a preset swaps prompts only.
+        recordBefore('prompts');
+        recordBefore('prompt_order');
+
         const promptMgr = typeof getPromptManager === 'function' ? getPromptManager() : null;
         try {
             promptMgr?.sanitizeServiceSettings?.();
