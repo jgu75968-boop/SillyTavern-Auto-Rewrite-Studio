@@ -284,6 +284,12 @@ export function createPresetRouting({
             live[settingKey] = structuredClone(preset[presetKey]);
         }
 
+        // sanitizeServiceSettings() splices prompt_order entries whose identifiers
+        // are missing from the (possibly swapped) prompts list. Snapshot both even
+        // when the rewrite preset lacks one of them, so release() can undo that.
+        recordBefore('prompts');
+        recordBefore('prompt_order');
+
         const promptMgr = typeof getPromptManager === 'function' ? getPromptManager() : null;
         try {
             promptMgr?.sanitizeServiceSettings?.();

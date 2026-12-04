@@ -132,34 +132,51 @@ async function readSseStream(resp, onChunk) {
     let buf = '';
     let out = '';
 
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-
-        for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith('data:')) continue;
-            const payload = trimmed.slice(5).trim();
-            if (payload === '[DONE]') continue;
+    const handleLine = line => {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith('data:')) return;
+        const payload = trimmed.slice(5).trim();
+        if (payload === '[DONE]') return;
+        let json;
+        try {
+            json = JSON.parse(payload);
+        } catch {
+            return;
+        }
+        if (json?.error) {
+            throw new AuxApiError(json.error.message || '副模型流式返回错误');
+        }
+        const delta = json?.choices?.[0]?.delta?.content
+            ?? json?.choices?.[0]?.message?.content
+            ?? json?.choices?.[0]?.text;
+        if (typeof delta === 'string' && delta) {
+            out += delta;
             try {
-                const json = JSON.parse(payload);
-                if (json?.error) {
-                    throw new AuxApiError(json.error.message || '副模型流式返回错误');
-                }
-                const delta = json?.choices?.[0]?.delta?.content
-                    ?? json?.choices?.[0]?.message?.content
-                    ?? json?.choices?.[0]?.text;
-                if (typeof delta === 'string' && delta) {
-                    out += delta;
-                    onChunk?.(out, delta);
-                }
+                onChunk?.(out, delta);
             } catch (err) {
-                if (err instanceof AuxApiError) throw err;
+                // A UI preview error must not abort the request.
+                console.warn('[Auto Rewrite Studio] onChunk failed:', err);
             }
         }
+    };
+
+    let finished = false;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += decoder.decode(value, { stream: true });
+            const lines = buf.split('\n');
+            buf = lines.pop() ?? '';
+            for (const line of lines) handleLine(line);
+        }
+        // Last event may arrive without a trailing newline.
+        buf += decoder.decode();
+        if (buf) handleLine(buf);
+        finished = true;
+    } finally {
+        // On a mid-stream error, close the connection so upstream stops generating.
+        if (!finished) reader.cancel().catch(() => {});
     }
 
     return out.trim();
@@ -397,7 +414,16 @@ export async function requestAuxCompletion(config, messages, { signal, onChunk, 
     if (mode === 'custom_openai') {
         return callViaCustomOpenAi(ctx, config, messages, { signal, onChunk, label });
     }
-    return callViaCurrentMainApi(ctx, messages, { label });
+    // generateRaw() takes no abort signal: race it against cancel/timeout so the
+    // workbench's cancel button and the configured timeout also work here.
+    return withTimeout(config?.timeoutSec, signal, label, reqSignal => new Promise((resolve, reject) => {
+        const onAbort = () => reject(new AuxApiError(`${label}已取消`));
+        if (reqSignal.aborted) return onAbort();
+        reqSignal.addEventListener('abort', onAbort, { once: true });
+        callViaCurrentMainApi(ctx, messages, { label })
+            .then(resolve, reject)
+            .finally(() => reqSignal.removeEventListener('abort', onAbort));
+    }));
 }
 
 export async function testAuxConnection(config, label = '连通测试') {
