@@ -206,7 +206,13 @@ export async function saveCompletedRewrite(ctx, job, message, draftInfo) {
         await ctx.eventSource.emit(deletionEvent, { messageId: job.index, swipeId: removed, newSwipeId: next.swipe_id });
     }
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== message) return;
-    if (typeof core.updateSwipeCounter === 'function') {
+    if (globalThis.__TAURITAVERN__ && typeof core.finalizeMessageContent === 'function') {
+        // TT prepares the displayed content per swipe ID, so a counter update cannot finish it.
+        if (message.swipe_id === next.swipe_id && document.querySelector(`#chat > .mes[mesid="${job.index}"]`)) {
+            ctx.addOneMessage(message, { type: 'swipe', forceId: job.index, scroll: false });
+            await core.finalizeMessageContent(job.index);
+        }
+    } else if (typeof core.updateSwipeCounter === 'function') {
         await core.updateSwipeCounter(job.index);
         if (keyOf(getContext()) === job.key && ctx.chat[job.index] === message) {
             core.refreshActiveSwipeButtons?.([job.index]);
