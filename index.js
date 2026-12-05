@@ -8,7 +8,7 @@ import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { createWorkbenchUI } from './src/workbench-ui.js';
 import { createModelRouting } from './model-routing.js';
 import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
-import { createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
+import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
@@ -340,6 +340,21 @@ function rewriteBlocker(ctx = getContext()) {
 
 function isIdle(ctx = getContext()) {
     return !rewriteBlocker(ctx);
+}
+
+function knotsBusyReason() {
+    return document.getElementById('qqj-fab-host')?.shadowRoot?.querySelector('button[aria-busy="true"]')
+        ? '等待千千结处理记忆' : '';
+}
+
+function knotsRewriteBlocker(ctx, messageId, message) {
+    const bridge = globalThis.qqj_v3_public_bridge_v1;
+    if (!globalThis.__TAURITAVERN__ || typeof bridge?.getStudioRewriteBlocker !== 'function') return undefined;
+    try {
+        const reason = bridge.getStudioRewriteBlocker({ chat: ctx.chat, messageId, message });
+        if (typeof reason === 'string') return reason;
+    } catch { /* Keep the existing busy check when the bridge cannot answer. */ }
+    return knotsBusyReason();
 }
 
 function setStatus(text) {
@@ -718,9 +733,9 @@ function drainQueue() {
         });
         return;
     }
-    const knotsBusy = document.getElementById('qqj-fab-host')?.shadowRoot?.querySelector('button[aria-busy="true"]');
-    if (knotsBusy) {
-        attempt.waitReason = '等待千千结处理记忆';
+    const knotsBlocker = knotsRewriteBlocker(ctx, attempt.index, attempt.message) ?? knotsBusyReason();
+    if (knotsBlocker) {
+        attempt.waitReason = knotsBlocker;
         ui?.refresh();
         scheduler?.retry(500);
         return;
@@ -791,6 +806,17 @@ function sameJob(job) {
     return installed && running === job && !job.cancelled && chatKey() === job.key;
 }
 
+async function waitForKnotsWriteWindow(job, ownsTarget, prefix = '', write = null) {
+    while (sameJob(job) && ownsTarget()) {
+        const reason = knotsRewriteBlocker(getContext(), job.index, job.source);
+        if (!reason) return write?.();
+        const waiting = `${prefix}${reason}`;
+        if (status !== waiting) setStatus(waiting);
+        await backgroundDelay(300);
+    }
+    throw new Error('重写已取消或聊天已变化');
+}
+
 function isRewriteOutputPending(chat, messageIndex, message) {
     const job = running;
     if (!job?.automatic || !job.generating || job.completed || !sameJob(job)) return false;
@@ -799,8 +825,9 @@ function isRewriteOutputPending(chat, messageIndex, message) {
         || !message || message.is_user || message.is_system) return false;
     if (messageIndex === job.index && message.extra?.[REVISION]?.id === job.id) return true;
     if (job.inplace) {
-        return job.nativeStarted && (messageIndex > job.index || (messageIndex === job.index && message.swipe_id === job.targetSwipe))
-            && ownsInplace(job);
+        const targetSwipe = messageIndex === job.index && message.swipe_id === job.targetSwipe;
+        return ownsInplace(job) && ((job.awaitingNativeSwipe && targetSwipe)
+            || (job.nativeStarted && (targetSwipe || messageIndex > job.index)));
     }
     return messageIndex > job.index + 1 && ownsTail(job, ctx);
 }
@@ -834,7 +861,7 @@ function appendFeedback(ctx, text, job) {
         is_system: false,
         send_date: new Date().toISOString(),
         mes: ctx.substituteParams(getRegexedString(text, regex_placement.USER_INPUT)),
-        extra: { [TEMP]: { id: job.id, sourceIndex: job.index } },
+        extra: { [TEMP]: { id: job.id, sourceIndex: job.index, kind: 'studio-feedback' } },
     };
     if (!message.mes.trim()) throw new Error('修改意见被用户输入正则清空');
     remember(job);
@@ -1045,6 +1072,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
 
         // ===== Stage 2: Native Rewriter Execution =====
+        await waitForKnotsWriteWindow(job, () => matches(attempt));
+        if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
         setStatus(isDual ? '阶段 2/2 准备重写正文' : '正在准备重写');
         if (cfg.deferMvuExtraAnalysis) {
             const deferRes = prepareDeferredMvuForJob(ctx, job);
@@ -1078,9 +1107,11 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (job.mvu?.active && (!job.mvuDeferred || mvuBusy())) {
             setStatus('等待 MVU 解析窗口');
             await waitMvuWindow(mvuReadyAt, () => sameJob(job) && (job.inplace ? ownsInplace(job) : getContext().chat.at(-1) === job.feedback));
-            if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
         }
 
+        const ownsStagedReply = () => job.inplace ? ownsInplace(job) : ownsTail(job);
+        await waitForKnotsWriteWindow(job, ownsStagedReply);
+        if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
         job.route = routing.acquire(routeSelection, data => sameJob(job) && job.generating
             && (independentApi ? Boolean(job.rewriteRequestType) && data?.type === job.rewriteRequestType : !mvuBusy()));
         job.presetRoute = presetRouting.acquire({ ...settings() });
@@ -1116,12 +1147,15 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') {
             throw new Error('未收到可用的重写正文');
         }
+        const ownsResult = () => ownsStagedReply() && (job.inplace || job.stopRequested || getContext().chat.at(-1) === last);
+        await waitForKnotsWriteWindow(job, ownsResult, '重写稿已收到 · ');
         if (!job.stopRequested) setStatus(job.mvu?.active ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
-        await finishMvu(job, last, () => sameJob(job) && (job.inplace ? ownsInplace(job)
-            : job.stopRequested ? ownsTail(job) : getContext().chat.at(-1) === last));
-        job.timing.finishedAt ??= Date.now();
-        if (job.inplace) await commitInplace(job, last);
-        else await collapse(job, last);
+        await finishMvu(job, last, () => sameJob(job) && ownsResult());
+        await waitForKnotsWriteWindow(job, ownsResult, '重写稿已收到 · ', () => {
+            if (!job.stopRequested) setStatus('正在保存重写稿');
+            job.timing.finishedAt ??= Date.now();
+            return job.inplace ? commitInplace(job, last) : collapse(job, last);
+        });
         job.completed = true;
         void notifySavedRewrite(ctx, job).catch(error => console.warn('[Auto Rewrite] Saved rewrite notification', error));
         if (isDual && job.critiqueSaved && !job.draftRemoved) {
