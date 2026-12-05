@@ -791,6 +791,31 @@ function sameJob(job) {
     return installed && running === job && !job.cancelled && chatKey() === job.key;
 }
 
+function isRewriteOutputPending(chat, messageIndex, message) {
+    const job = running;
+    if (!job?.automatic || !job.generating || job.completed || !sameJob(job)) return false;
+    const ctx = getContext();
+    if (ctx.chat !== chat || messageIndex !== chat.length - 1 || chat[messageIndex] !== message
+        || !message || message.is_user || message.is_system) return false;
+    if (messageIndex === job.index && message.extra?.[REVISION]?.id === job.id) return true;
+    if (job.inplace) {
+        return job.nativeStarted && (messageIndex > job.index || (messageIndex === job.index && message.swipe_id === job.targetSwipe))
+            && ownsInplace(job);
+    }
+    return messageIndex > job.index + 1 && ownsTail(job, ctx);
+}
+
+async function notifySavedRewrite(ctx, job) {
+    if (!job.automatic || job.stopRequested || !sameJob(job)
+        || ctx.chat !== getContext().chat || job.index !== ctx.chat.length - 1) return;
+    const message = ctx.chat[job.index];
+    const revision = message?.extra?.[REVISION];
+    if (revision?.id !== job.id || message.swipe_id !== revision.rewrittenSwipe) return;
+    await ctx.eventSource.emit('auto-rewrite-studio:rewrite-saved', {
+        chat: ctx.chat, messageId: job.index, message, swipeId: message.swipe_id, revisionId: revision.id,
+    });
+}
+
 function stoppedReply(job) {
     if (job.inplace) return getInplaceReply(job);
     if (!ownsTail(job)) return null;
@@ -1098,6 +1123,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
         job.completed = true;
+        void notifySavedRewrite(ctx, job).catch(error => console.warn('[Auto Rewrite] Saved rewrite notification', error));
         if (isDual && job.critiqueSaved && !job.draftRemoved) {
             markCritiqueStage2Result({
                 chatKey: job.key,
@@ -1266,7 +1292,7 @@ export function enable() {
     const tookOverLegacy = suppressLegacyAutoRewrite(false);
     installed = true;
     scheduler = createBackgroundScheduler(drainQueue);
-    globalThis[STUDIO_RUNTIME] = { disable, willAutoRewriteDraft };
+    globalThis[STUDIO_RUNTIME] = { disable, willAutoRewriteDraft, isRewriteOutputPending };
     const ctx = getContext();
     const { eventTypes: events } = ctx;
     if (tookOverLegacy) {
