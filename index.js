@@ -115,12 +115,15 @@ export function normalizeSettings(raw) {
     let changed = false;
 
     if (typeof target.auto !== 'boolean') { target.auto = false; changed = true; }
+    if (typeof target.removeDraftAfterAutoRewrite !== 'boolean') { target.removeDraftAfterAutoRewrite = false; changed = true; }
     if (typeof target.feedback !== 'string' || !target.feedback.trim()) {
         target.feedback = DEFAULT_FEEDBACK;
         changed = true;
     }
     if (typeof target.profileId !== 'string') { target.profileId = ''; changed = true; }
     if (typeof target.model !== 'string') { target.model = ''; changed = true; }
+    if (typeof target.rewriterApiPresetId !== 'string') { target.rewriterApiPresetId = ''; changed = true; }
+    if (!Array.isArray(target.rewriterApiPresets)) { target.rewriterApiPresets = []; changed = true; }
     if (typeof target.rewriterPreset !== 'string') { target.rewriterPreset = ''; changed = true; }
     if (typeof target.rewriterPresetPromptsOnly !== 'boolean') { target.rewriterPresetPromptsOnly = false; changed = true; }
 
@@ -391,7 +394,7 @@ function getMultiVersionFloors() {
             return {
                 swipeId: idx,
                 label: `第 ${idx + 1} 版 · ${modeLabel}`,
-                shortLabel: idx === 0 ? '初稿 v1' : `第 ${idx + 1} 版`,
+                shortLabel: idx === 0 && isOriginal ? '初稿 v1' : `第 ${idx + 1} 版`,
                 text,
                 isOriginal,
                 isCurrent: idx === currentSwipe,
@@ -691,6 +694,29 @@ function drainQueue() {
     const blocker = rewriteBlocker(ctx);
     if (blocker) { setStatus(blocker); scheduler?.retry(); return; }
     if (composerBusy()) { setStatus('输入框有草稿或附件，暂缓自动重写'); scheduler?.retry(); return; }
+    if (attempt.waitingForWrites) return;
+    if (!attempt.writesSettled) {
+        attempt.waitingForWrites = true;
+        void waitForReplyWrites(ctx, attempt).then(() => {
+            attempt.waitingForWrites = false;
+            attempt.writesSettled = true;
+            queue();
+        }).catch(error => {
+            if (pending !== attempt) return;
+            clearPending();
+            setStatus(`未能确认初稿已保存：${error?.message || error}`);
+        });
+        return;
+    }
+    const knotsBusy = document.getElementById('qqj-fab-host')?.shadowRoot?.querySelector('button[aria-busy="true"]');
+    if (knotsBusy) {
+        attempt.knotsWaitUntil ??= Date.now() + 15_000;
+        if (Date.now() < attempt.knotsWaitUntil) {
+            setStatus('千千结正在处理记忆，暂缓自动重写');
+            scheduler?.retry(500);
+            return;
+        }
+    }
     attempt.text = attempt.message.mes;
     if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); return; }
     cycle.attempted = true;
@@ -698,6 +724,41 @@ function drainQueue() {
     cycle.notice = null;
     clearPending();
     void rewrite(attempt, true, notice);
+}
+
+async function waitForReplyWrites(ctx, attempt) {
+    // TT can emit GENERATION_ENDED before final rendering and saving the reply.
+    await core.waitForGenerationIdle?.();
+    if (pending !== attempt || !matches(attempt, getContext(), false)) return;
+    const writes = globalThis[Symbol.for('st.message-write-coordinator.v1')];
+    // Only drain earlier writes. Generating while holding this lock would deadlock
+    // extensions that write from the host's awaited message events.
+    if (writes?.version === 1) await writes.run(ctx.chat, 'auto-rewrite-studio', () => {});
+}
+
+function captureAutomaticReply(id, type) {
+    if (pending || running || !settings().auto || !cycle?.eligible || cycle.attempted
+        || type === 'first_message' || type === 'quiet') return;
+    const ctx = getContext();
+    const attempt = latestReply(ctx);
+    if (!attempt || attempt.key !== cycle.key || Number(id) !== attempt.index) return;
+    const stream = ctx.streamingProcessor;
+    if (stream?.messageId === attempt.index && (stream.isStopped || stream.abortController?.signal?.aborted)) return;
+    pending = { ...attempt, cycleId: cycle.id, firstReply: cycle.firstReply && ctx.chat.length > cycle.startLength };
+    cycle.notice ??= beginNotice();
+    queue();
+}
+
+// Veridis can ask before dispatching automatic AI cleanup of this exact draft.
+function willAutoRewriteDraft(chat, messageIndex, message) {
+    if (!installed || running || !cycle?.eligible || !cycle.firstReply || cycle.attempted) return false;
+    const ctx = getContext();
+    const cfg = ctx.extensionSettings[KEY];
+    if (!cfg?.auto || ctx.chat !== chat || chatKey(ctx) !== cycle.key || messageIndex < cycle.startLength
+        || messageIndex !== chat.length - 1 || !message || chat[messageIndex] !== message
+        || message.is_user || message.is_system || (pending && !matches(pending, ctx, false))) return false;
+    if (cfg.rewriterApiPresetId && routing.describe(cfg).error) return false;
+    return cfg.pipelineMode === 'dual' || Boolean(quickDrafts.get(cycle.key)?.text.trim() || composedFeedback(cfg).text);
 }
 
 function sameJob(job) {
@@ -759,6 +820,19 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     }
     if (!matches(attempt, ctx) || !isIdle(ctx) || composerBusy()) { notice?.finish(false); return; }
 
+    if (attempt.message.tt_swipe_cold && typeof core.hydrateChatMessageSwipes === 'function') {
+        const loaded = await core.hydrateChatMessageSwipes(attempt.index).catch(error => {
+            console.error('[Auto Rewrite] Load swipe versions', error);
+            setStatus('无法加载当前楼层的滑动版本，已暂缓重写');
+            return false;
+        });
+        if (!loaded || running || !matches(attempt)
+            || !isIdle() || composerBusy()) {
+            notice?.finish(false);
+            return;
+        }
+    }
+
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const isDual = cfg.pipelineMode === 'dual';
@@ -775,6 +849,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         savedOnlyCancel: false,
         generating: false,
         automatic,
+        removeDraftAfterAutoRewrite: cfg.removeDraftAfterAutoRewrite && automatic && attempt.firstReply === true,
         pipelineMode: isDual ? 'dual' : 'unified',
         stage: isDual && !reuseRequested ? 'critique' : 'rewrite',
         reusedCritique: reuseRequested,
@@ -927,7 +1002,12 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         prepareMvu(job);
         const instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
-        if (canRewriteInplace()) {
+        const routeSelection = { ...settings() };
+        const independentApi = Boolean(routeSelection.rewriterApiPresetId);
+        // TT's Agent-capable native swipe can store request settings as a run snapshot.
+        // The normal Generate path keeps the credentials in the transport request.
+        const ttAgentCapable = typeof globalThis.__TAURITAVERN__?.api?.agent?.profiles?.load === 'function';
+        if (canRewriteInplace() && !(independentApi && ttAgentCapable)) {
             await prepareInplace(job, instruction);
         } else {
             const { message, index } = appendFeedback(ctx, instruction, job);
@@ -950,7 +1030,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
         }
 
-        job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
+        job.route = routing.acquire(routeSelection, data => sameJob(job) && job.generating
+            && (independentApi ? Boolean(job.rewriteRequestType) && data?.type === job.rewriteRequestType : !mvuBusy()));
         job.presetRoute = presetRouting.acquire({ ...settings() });
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
         const liveCtx = getContext();
@@ -980,6 +1061,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
+        job.route?.assertApplied?.();
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') {
             throw new Error('未收到可用的重写正文');
         }
@@ -990,7 +1072,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
         job.completed = true;
-        if (isDual && job.critiqueSaved) {
+        if (isDual && job.critiqueSaved && !job.draftRemoved) {
             markCritiqueStage2Result({
                 chatKey: job.key,
                 floorIndex: job.index,
@@ -1009,6 +1091,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         setStatus(job.stopRequested
             ? '已停止，当前重写稿已保留，原稿仍在上一版'
+            : job.draftRemoved ? '重写已完成，已删除本轮初稿'
+            : job.draftRemovalFailed ? '重写已保存，初稿删除未保存，已保留初稿'
             : (isDual
                 ? (job.reusedCritique ? '已复用保存的审稿意见完成重写，可在工作台查看字级对比' : '双模型审校重写已完成，可在工作台查看字级对比')
                 : '重写已完成，原稿已保存为上一版'));
@@ -1156,7 +1240,7 @@ export function enable() {
     const tookOverLegacy = suppressLegacyAutoRewrite(false);
     installed = true;
     scheduler = createBackgroundScheduler(drainQueue);
-    globalThis[STUDIO_RUNTIME] = { disable };
+    globalThis[STUDIO_RUNTIME] = { disable, willAutoRewriteDraft };
     const ctx = getContext();
     const { eventTypes: events } = ctx;
     if (tookOverLegacy) {
@@ -1271,7 +1355,7 @@ export function enable() {
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
         if (dryRun) return;
         storyOracleBridge?.ensureOrder(getContext());
-        if (mvuBusy()) {
+        if (running && mvuBusy()) {
             if (running?.inplace) clearInplacePrompts(running);
             clearRewriterExtraPrompts(getContext(), running);
             return;
@@ -1298,6 +1382,7 @@ export function enable() {
                 if (rootSwipe || toolContinuation) {
                     running.replyReceived = false;
                     running.nativeStarted = true;
+                    running.rewriteRequestType = type;
                     updateInplacePrompts(running, type);
                     const curCtx = getContext();
                     applyRewriterExtensionPrompts(curCtx, running, type, {
@@ -1312,6 +1397,7 @@ export function enable() {
             if (type === 'quiet') {
                 clearRewriterExtraPrompts(getContext(), running);
             } else if (!running.inplace && running.generating && options?.automatic_trigger) {
+                running.rewriteRequestType = type || 'normal';
                 const curCtx = getContext();
                 applyRewriterExtensionPrompts(curCtx, running, type || 'normal', {
                     fallbackTailToInChat: curCtx.mainApi !== 'openai',
@@ -1331,12 +1417,17 @@ export function enable() {
             }
             return;
         }
+        // Background extensions can start a quiet request while the original
+        // reply is still being finalized. That isn't a new visible reply.
+        if (type === 'quiet') return;
         clearPending();
         cycle = {
             id: ++sequence,
             key: chatKey(),
+            startLength: getContext().chat.length,
+            firstReply: type == null || type === '' || type === 'normal',
             attempted: false,
-            eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()),
+            eligible: [undefined, null, '', 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()),
         };
         ui?.refresh();
     });
@@ -1349,18 +1440,8 @@ export function enable() {
         }
         markStaging(running);
         ui?.refresh();
-        if (running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
-        const currentCtx = getContext();
-        const stream = currentCtx.streamingProcessor;
-        if (stream?.isStopped || stream?.abortController?.signal.aborted) return;
-        const message = currentCtx.chat.at(-1);
-        const text = message?.mes;
-        if (chatKey(currentCtx) !== cycle.key || Number(id) !== currentCtx.chat.length - 1 || !message
-            || message.is_user || message.is_system || !text?.trim() || text.trim() === '...') return;
-        pending = { cycleId: cycle.id, key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 };
-        cycle.notice ??= beginNotice();
-        queue();
     });
+    subscribe(events.CHARACTER_MESSAGE_RENDERED || events.MESSAGE_RECEIVED, captureAutomaticReply);
     subscribe(events.GENERATION_ENDED, () => {
         if (!running) mvuReadyAt = Date.now() + 3100;
         ui?.refresh();
@@ -1370,6 +1451,7 @@ export function enable() {
     subscribe(events.MESSAGE_EDITED, id => {
         if (pending && Number(id) === pending.index) {
             clearPending();
+            cycle = null;
             setStatus('回复已编辑，已取消本次自动重写');
         }
     });
