@@ -98,7 +98,7 @@ function makeSwitchRow(id, title, sub = '') {
 
 const draftRemovalSwitches = ['rw_easy_remove_auto_draft', 'rw_remove_auto_draft'];
 const makeDraftRemovalSwitch = id => makeSwitchRow(id, '自动重写成功后删除本轮初稿',
-    '仅在新回复的重写稿保存后，永久删除该次首轮回复的一个滑动页。');
+    '重写稿保存后，只删除本轮新生成的初稿滑动页，保留原有版本。');
 
 function guardEditableArrowKeys(root) {
     const isEditable = el => el instanceof HTMLInputElement
@@ -3876,10 +3876,10 @@ export function createWorkbenchUI({
             ? (v.status || '正在重写…')
             : v.waiting
                 ? '等待保存后自动重写…'
-                : v.blocker || (v.link?.original ? '原稿' : v.stopped ? '已停止，重写稿已保留' : v.link ? `第 ${v.reply.swipeId + 1}/${v.swipeCount} 版` : '');
+                : v.queueStatus || v.blocker || (v.link?.original ? '原稿' : v.stopped ? '已停止，重写稿已保留' : v.link ? `第 ${v.reply.swipeId + 1}/${v.swipeCount} 版` : '');
         const meta = bar.querySelector('[data-meta]');
         meta.hidden = !caption;
-        bar.querySelector('[data-indicator]').hidden = (!v.busy && !v.waiting) || v.cancelled || v.stopping;
+        bar.querySelector('[data-indicator]').hidden = !(v.busy || v.waiting || v.queueStatus) || v.cancelled || v.stopping;
         bar.querySelector('[data-caption]').textContent = caption;
         const timeEl = bar.querySelector('[data-time]');
         const elapsed = v.timing && v.busy ? formatDuration(Date.now() - v.timing.rewriteStartedAt) : '';
