@@ -95,6 +95,10 @@ function makeSwitchRow(id, title, sub = '') {
       </label>`;
 }
 
+const draftRemovalSwitches = ['rw_easy_remove_auto_draft', 'rw_remove_auto_draft'];
+const makeDraftRemovalSwitch = id => makeSwitchRow(id, '自动重写成功后删除本轮初稿',
+    '仅在新回复的重写稿保存后，永久删除该次首轮回复的一个滑动页。');
+
 function guardEditableArrowKeys(root) {
     const isEditable = el => el instanceof HTMLInputElement
         || el instanceof HTMLTextAreaElement
@@ -229,6 +233,7 @@ function renderWorkbenchMarkup() {
                     <span class="rw-easy-step-title"><span class="rw-easy-num">3</span>常用快捷开关</span>
                   </div>
                   ${makeSwitchRow('rw_easy_auto_toggle', '每次生成新回复后自动重写', '打开后无需手动点按钮，每轮回复落楼自动重修一版')}
+                  ${makeDraftRemovalSwitch(draftRemovalSwitches[0])}
                   ${makeSwitchRow('rw_easy_skip_cot_toggle', '重写时跳过原预设思维链 / 草稿本（防重复输出）', '只对重写阶段生效，不影响首轮正常对话；避免重写再吐一遍 <thinking>')}
                   <div id="rw_easy_so_wrap" style="display:none;">
                     ${makeSwitchRow('rw_easy_so_toggle', '故事神谕：跳过初稿，仅在重写（二版）出稿时自动诊断', '保持故事神谕勾选「每条新回复自动诊断」即可，出初稿自动静默跳过、不用手动取消，二版落地再诊断一次')}
@@ -270,6 +275,7 @@ function renderWorkbenchMarkup() {
                 <button type="button" class="rw-btn" id="rw_ov_goto_lab_btn">打开提示词工坊</button>
               </div>
               <div class="rw-card-desc" id="rw_ov_status_line">状态：等待下一次生成</div>
+              ${makeDraftRemovalSwitch(draftRemovalSwitches[1])}
               <div class="rw-row" id="rw_ov_compat_pills"></div>
             </div>
 
@@ -473,11 +479,37 @@ function renderWorkbenchMarkup() {
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">阶段 2 · 重写执行模型（Rewriter）</div>
-                  <div class="rw-card-desc">用于实际生成重写后正文（一体化模式也使用此路由）。留空则沿用首轮对话连接与模型。</div>
+                  <div class="rw-card-desc">一体化和双模型模式的正文重写均使用此处选定的 API。插件预设支持 OpenAI 兼容接口。</div>
                 </div>
                 <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_refresh_btn">刷新可用模型</button>
               </div>
-              <div class="rw-grid-2">
+              <div class="rw-field">
+                <label for="rw_rewriter_api_preset">重写 API 预设</label>
+                <div class="rw-row">
+                  <select id="rw_rewriter_api_preset" class="rw-select"></select>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_api_add">新建预设</button>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_api_remove">删除预设</button>
+                </div>
+              </div>
+              <div class="rw-grid-2" id="rw_rewriter_api_fields" style="display:none">
+                <div class="rw-field">
+                  <label for="rw_rewriter_api_name">预设名称</label>
+                  <input type="text" id="rw_rewriter_api_name" class="rw-input" />
+                </div>
+                <div class="rw-field">
+                  <label for="rw_rewriter_api_url">API Base URL</label>
+                  <input type="url" id="rw_rewriter_api_url" class="rw-input rw-mono" placeholder="https://example.com/v1" />
+                </div>
+                <div class="rw-field">
+                  <label for="rw_rewriter_api_key">API Key（免密接口可留空）</label>
+                  <input type="password" id="rw_rewriter_api_key" class="rw-input rw-mono" autocomplete="off" />
+                </div>
+                <div class="rw-field">
+                  <label for="rw_rewriter_api_model">重写模型</label>
+                  <input type="text" id="rw_rewriter_api_model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="填写或选择模型 ID" />
+                </div>
+              </div>
+              <div class="rw-grid-2" id="rw_rewriter_connection_fields">
                 <div class="rw-field">
                   <label for="rw_rewriter_profile">重写专用连接配置（聊天补全）</label>
                   <select id="rw_rewriter_profile" class="rw-select"></select>
@@ -485,9 +517,9 @@ function renderWorkbenchMarkup() {
                 <div class="rw-field">
                   <label for="rw_rewriter_model">重写专用模型型号（留空沿用配置默认）</label>
                   <input type="text" id="rw_rewriter_model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="留空表示使用所选配置的默认模型" />
-                  <datalist id="rw_rewriter_model_list"></datalist>
                 </div>
               </div>
+              <datalist id="rw_rewriter_model_list"></datalist>
               <div class="rw-field">
                 <label for="rw_rewriter_preset">重写专用「对话补全预设」（留空沿用正文当前预设）</label>
                 <select id="rw_rewriter_preset" class="rw-select"></select>
@@ -522,7 +554,7 @@ function renderWorkbenchMarkup() {
             </div>
 
             <div class="rw-easy-banner rw-easy-only">
-              <span>API 配置完直接就能开写啦！留空「重写专用连接配置」会默认沿用你当前主对话的模型。</span>
+              <span>使用酒馆连接配置时，重写专用连接和型号均留空即可沿用主对话。</span>
               <div class="rw-row">
                 <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_easy_back_home_btn">返回极简主页 →</button>
               </div>
@@ -1657,6 +1689,22 @@ export function createWorkbenchUI({
 
         // Rewriter routing
         const route = getRouting();
+        const apiPreset = cfg.rewriterApiPresets.find(item => item.id === cfg.rewriterApiPresetId);
+        const apiSelect = q('rw_rewriter_api_preset');
+        if (apiSelect) {
+            const options = ['<option value="">使用下方酒馆连接配置</option>'];
+            for (const item of cfg.rewriterApiPresets) {
+                options.push(`<option value="${escapeHtml(item.id)}">${escapeHtml(item.name?.trim() || '插件 API 预设')}</option>`);
+            }
+            if (cfg.rewriterApiPresetId && !apiPreset) {
+                options.push(`<option value="${escapeHtml(cfg.rewriterApiPresetId)}">预设已删除，请重新选择</option>`);
+            }
+            setSelectOptionsIfChanged(apiSelect, options.join(''), cfg.rewriterApiPresetId);
+            q('rw_rewriter_api_fields').style.display = apiPreset ? '' : 'none';
+            q('rw_rewriter_connection_fields').style.display = cfg.rewriterApiPresetId ? 'none' : '';
+            q('rw_rewriter_api_remove').disabled = !apiPreset;
+        }
+        for (const field of ['name', 'url', 'key', 'model']) setVal(`rw_rewriter_api_${field}`, apiPreset?.[field] || '');
         const rwProf = q('rw_rewriter_profile');
         if (rwProf) {
             const profHtml = `<option value="">沿用当前主对话 API</option>`
@@ -2540,6 +2588,13 @@ export function createWorkbenchUI({
             sync();
             refresh();
         });
+        for (const id of draftRemovalSwitches) {
+            on(id, 'change', e => {
+                getSettings().removeDraftAfterAutoRewrite = e.target.checked;
+                saveSettings();
+                syncEntryIndicators();
+            });
+        }
 
         // Experience mode switch (奶人模式 vs 高手模式) right beside auto-rewrite
         const setExperienceMode = nextMode => {
@@ -2841,6 +2896,41 @@ export function createWorkbenchUI({
         });
 
         // Rewriter routing
+        on('rw_rewriter_api_preset', 'change', e => {
+            onRoute({ rewriterApiPresetId: e.target.value });
+            renderModelsTab();
+            renderOverview();
+        });
+        on('rw_rewriter_api_add', 'click', () => {
+            const cfg = getSettings();
+            const id = `api-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+            const preset = { id, name: `重写 API ${cfg.rewriterApiPresets.length + 1}`, url: '', key: '', model: '' };
+            onRoute({ rewriterApiPresets: [...cfg.rewriterApiPresets, preset], rewriterApiPresetId: id });
+            renderModelsTab();
+            q('rw_rewriter_api_name')?.focus();
+        });
+        on('rw_rewriter_api_remove', 'click', () => {
+            const cfg = getSettings();
+            onRoute({ rewriterApiPresets: cfg.rewriterApiPresets.filter(item => item.id !== cfg.rewriterApiPresetId), rewriterApiPresetId: '' });
+            renderModelsTab();
+            renderOverview();
+        });
+        for (const field of ['name', 'url', 'key', 'model']) {
+            on(`rw_rewriter_api_${field}`, 'change', e => {
+                const cfg = getSettings();
+                const preset = cfg.rewriterApiPresets.find(item => item.id === cfg.rewriterApiPresetId);
+                if (!preset) return;
+                if (field === 'url' || field === 'key') {
+                    const next = { ...preset, [field]: e.target.value };
+                    onRoute({ rewriterApiPresets: cfg.rewriterApiPresets.map(item => item === preset ? next : item) });
+                } else {
+                    preset[field] = e.target.value;
+                    saveSettings();
+                }
+                renderModelsTab();
+                renderOverview();
+            });
+        }
         on('rw_rewriter_profile', 'change', e => {
             onRoute({ profileId: e.target.value });
             renderModelsTab();
@@ -3367,6 +3457,10 @@ export function createWorkbenchUI({
         if (autoToggle) autoToggle.checked = active;
         const easyAutoToggle = q('rw_easy_auto_toggle');
         if (easyAutoToggle) easyAutoToggle.checked = active;
+        for (const id of draftRemovalSwitches) {
+            const toggle = q(id);
+            if (toggle) toggle.checked = cfg.removeDraftAfterAutoRewrite;
+        }
         const autoDot = q('rw_auto_dot');
         if (autoDot) autoDot.classList.toggle('is-on', active);
         const autoText = q('rw_auto_text');
