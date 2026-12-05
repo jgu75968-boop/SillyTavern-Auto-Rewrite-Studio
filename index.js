@@ -475,6 +475,11 @@ function view() {
     const blocker = rewriteBlocker(ctx);
     const waiting = Boolean(manualWait && reply && manualWait.key === reply.key && manualWait.index === reply.index);
     const busyComposer = composerBusy();
+    const queueBlocker = blocker === '正在保存聊天' && globalThis.__TAURITAVERN__ ? '等待 TT 保存聊天' : blocker;
+    const queueReason = queueBlocker || (busyComposer ? '等待输入框空闲' : pending?.waitReason);
+    const queueStatus = pending && !running && matches(pending, ctx, false)
+        ? ['自动重写已排队', queueReason].filter(Boolean).join(' · ')
+        : '';
     const swipeCount = reply?.message?.swipes?.length || 1;
     const activePipeline = running?.pipelineMode || settings().pipelineMode;
     const savedCritique = activePipeline === 'dual' && !running && reply
@@ -483,7 +488,8 @@ function view() {
     return {
         reply,
         link: running ? null : versionLink(reply),
-        status,
+        status: queueStatus || status,
+        queueStatus,
         busy: Boolean(running),
         stage: running?.stage || '',
         pipelineMode: activePipeline,
@@ -691,15 +697,19 @@ function drainQueue() {
         setStatus('聊天或回复已变化，已取消本次自动重写');
         return;
     }
-    const blocker = rewriteBlocker(ctx);
-    if (blocker) { setStatus(blocker); scheduler?.retry(); return; }
-    if (composerBusy()) { setStatus('输入框有草稿或附件，暂缓自动重写'); scheduler?.retry(); return; }
+    if (rewriteBlocker(ctx) || composerBusy()) {
+        ui?.refresh();
+        scheduler?.retry();
+        return;
+    }
     if (attempt.waitingForWrites) return;
     if (!attempt.writesSettled) {
         attempt.waitingForWrites = true;
         void waitForReplyWrites(ctx, attempt).then(() => {
+            if (pending !== attempt) return;
             attempt.waitingForWrites = false;
             attempt.writesSettled = true;
+            attempt.waitReason = '';
             queue();
         }).catch(error => {
             if (pending !== attempt) return;
@@ -710,15 +720,13 @@ function drainQueue() {
     }
     const knotsBusy = document.getElementById('qqj-fab-host')?.shadowRoot?.querySelector('button[aria-busy="true"]');
     if (knotsBusy) {
-        attempt.knotsWaitUntil ??= Date.now() + 15_000;
-        if (Date.now() < attempt.knotsWaitUntil) {
-            setStatus('千千结正在处理记忆，暂缓自动重写');
-            scheduler?.retry(500);
-            return;
-        }
+        attempt.waitReason = '等待千千结处理记忆';
+        ui?.refresh();
+        scheduler?.retry(500);
+        return;
     }
     attempt.text = attempt.message.mes;
-    if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); return; }
+    if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); ui?.refresh(); return; }
     cycle.attempted = true;
     const notice = cycle.notice;
     cycle.notice = null;
@@ -728,12 +736,29 @@ function drainQueue() {
 
 async function waitForReplyWrites(ctx, attempt) {
     // TT can emit GENERATION_ENDED before final rendering and saving the reply.
+    if (typeof core.waitForGenerationIdle === 'function') {
+        attempt.waitReason = '等待酒馆完成首轮生成';
+        ui?.refresh();
+    }
     await core.waitForGenerationIdle?.();
     if (pending !== attempt || !matches(attempt, getContext(), false)) return;
     const writes = globalThis[Symbol.for('st.message-write-coordinator.v1')];
     // Only drain earlier writes. Generating while holding this lock would deadlock
     // extensions that write from the host's awaited message events.
-    if (writes?.version === 1) await writes.run(ctx.chat, 'auto-rewrite-studio', () => {});
+    if (writes?.version === 1) {
+        attempt.waitReason = '等待其他插件完成消息写入';
+        ui?.refresh();
+        await writes.run(ctx.chat, 'auto-rewrite-studio', () => {});
+    }
+}
+
+function isNewAutomaticDraft(attempt, generation) {
+    if (generation.firstReply) return attempt.index >= generation.startLength && attempt.swipeId === 0;
+    if (generation.type === 'regenerate') {
+        return attempt.message !== generation.startTail && attempt.index >= generation.startLength - 1
+            && attempt.swipeId === 0 && (attempt.message.swipes?.length ?? 0) <= 1;
+    }
+    return attempt.message === generation.startTail && attempt.swipeId === generation.newSwipeId;
 }
 
 function captureAutomaticReply(id, type) {
@@ -744,8 +769,9 @@ function captureAutomaticReply(id, type) {
     if (!attempt || attempt.key !== cycle.key || Number(id) !== attempt.index) return;
     const stream = ctx.streamingProcessor;
     if (stream?.messageId === attempt.index && (stream.isStopped || stream.abortController?.signal?.aborted)) return;
-    pending = { ...attempt, cycleId: cycle.id, firstReply: cycle.firstReply && ctx.chat.length > cycle.startLength };
+    pending = { ...attempt, cycleId: cycle.id, removableDraft: isNewAutomaticDraft(attempt, cycle) };
     cycle.notice ??= beginNotice();
+    ui?.refresh();
     queue();
 }
 
@@ -849,7 +875,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         savedOnlyCancel: false,
         generating: false,
         automatic,
-        removeDraftAfterAutoRewrite: cfg.removeDraftAfterAutoRewrite && automatic && attempt.firstReply === true,
+        removeDraftAfterAutoRewrite: cfg.removeDraftAfterAutoRewrite && automatic && attempt.removableDraft === true,
         pipelineMode: isDual ? 'dual' : 'unified',
         stage: isDual && !reuseRequested ? 'critique' : 'rewrite',
         reusedCritique: reuseRequested,
@@ -1421,13 +1447,22 @@ export function enable() {
         // reply is still being finalized. That isn't a new visible reply.
         if (type === 'quiet') return;
         clearPending();
+        const ctx = getContext();
+        const startTail = ctx.chat.at(-1);
+        // TT selects the next index before it puts the new swipe in the array.
+        const newSwipeId = type === 'swipe' && Array.isArray(startTail?.swipes) && startTail.swipe_id === startTail.swipes.length
+            ? startTail.swipe_id
+            : null;
         cycle = {
             id: ++sequence,
-            key: chatKey(),
-            startLength: getContext().chat.length,
+            key: chatKey(ctx),
+            startLength: ctx.chat.length,
+            startTail,
+            newSwipeId,
+            type,
             firstReply: type == null || type === '' || type === 'normal',
             attempted: false,
-            eligible: [undefined, null, '', 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()),
+            eligible: [undefined, null, '', 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(ctx),
         };
         ui?.refresh();
     });
@@ -1454,6 +1489,12 @@ export function enable() {
             cycle = null;
             setStatus('回复已编辑，已取消本次自动重写');
         }
+    });
+    subscribe(events.MESSAGE_SWIPE_DELETED, data => {
+        if (!pending || Number(data?.messageId) !== pending.index) return;
+        clearPending();
+        cycle = null;
+        setStatus('回复版本已变化，已取消本次自动重写');
     });
     subscribe(events.MESSAGE_SWIPED, async id => {
         const currentCtx = getContext();
