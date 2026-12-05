@@ -47,6 +47,7 @@ import {
 } from './rewriter-prompt.js';
 
 const VERSION = CURRENT_VERSION;
+const API_PRESET_FIELDS = ['name', 'url', 'key', 'model'];
 const HOST_ID = 'starw-workbench-host';
 const TOPBAR_BTN_ID = 'starw-topbar-button';
 const MENU_ITEM_ID = 'starw-menu-item';
@@ -491,7 +492,7 @@ function renderWorkbenchMarkup() {
                   <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_api_remove">删除预设</button>
                 </div>
               </div>
-              <div class="rw-grid-2" id="rw_rewriter_api_fields" style="display:none">
+              <div class="rw-grid-2" id="rw_rewriter_api_fields" role="form" aria-label="重写 API 预设" style="display:none">
                 <div class="rw-field">
                   <label for="rw_rewriter_api_name">预设名称</label>
                   <input type="text" id="rw_rewriter_api_name" class="rw-input" />
@@ -506,7 +507,7 @@ function renderWorkbenchMarkup() {
                 </div>
                 <div class="rw-field">
                   <label for="rw_rewriter_api_model">重写模型</label>
-                  <input type="text" id="rw_rewriter_api_model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="填写或选择模型 ID" />
+                  <input type="text" id="rw_rewriter_api_model" name="model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="填写或选择模型 ID" />
                 </div>
               </div>
               <div class="rw-grid-2" id="rw_rewriter_connection_fields">
@@ -1704,7 +1705,7 @@ export function createWorkbenchUI({
             q('rw_rewriter_connection_fields').style.display = cfg.rewriterApiPresetId ? 'none' : '';
             q('rw_rewriter_api_remove').disabled = !apiPreset;
         }
-        for (const field of ['name', 'url', 'key', 'model']) setVal(`rw_rewriter_api_${field}`, apiPreset?.[field] || '');
+        for (const field of API_PRESET_FIELDS) setVal(`rw_rewriter_api_${field}`, apiPreset?.[field] || '');
         const rwProf = q('rw_rewriter_profile');
         if (rwProf) {
             const profHtml = `<option value="">沿用当前主对话 API</option>`
@@ -2915,21 +2916,26 @@ export function createWorkbenchUI({
             renderModelsTab();
             renderOverview();
         });
-        for (const field of ['name', 'url', 'key', 'model']) {
-            on(`rw_rewriter_api_${field}`, 'change', e => {
-                const cfg = getSettings();
-                const preset = cfg.rewriterApiPresets.find(item => item.id === cfg.rewriterApiPresetId);
-                if (!preset) return;
-                if (field === 'url' || field === 'key') {
-                    const next = { ...preset, [field]: e.target.value };
-                    onRoute({ rewriterApiPresets: cfg.rewriterApiPresets.map(item => item === preset ? next : item) });
-                } else {
-                    preset[field] = e.target.value;
-                    saveSettings();
-                }
-                renderModelsTab();
-                renderOverview();
-            });
+        const saveApiPreset = () => {
+            const cfg = getSettings();
+            const preset = cfg.rewriterApiPresets.find(item => item.id === cfg.rewriterApiPresetId);
+            if (!preset) return;
+            // API Manager sets all inputs before dispatching their change events.
+            // Save the whole form before a render reads the preset back into it.
+            const values = Object.fromEntries(API_PRESET_FIELDS.map(field => [field, q(`rw_rewriter_api_${field}`).value]));
+            if (API_PRESET_FIELDS.every(field => preset[field] === values[field])) return;
+            if (preset.url !== values.url || preset.key !== values.key) {
+                const next = { ...preset, ...values };
+                onRoute({ rewriterApiPresets: cfg.rewriterApiPresets.map(item => item === preset ? next : item) });
+            } else {
+                Object.assign(preset, values);
+                saveSettings();
+            }
+            renderModelsTab();
+            renderOverview();
+        };
+        for (const field of API_PRESET_FIELDS) {
+            on(`rw_rewriter_api_${field}`, 'change', saveApiPreset);
         }
         on('rw_rewriter_profile', 'change', e => {
             onRoute({ profileId: e.target.value });
