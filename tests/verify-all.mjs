@@ -4,17 +4,23 @@ import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const testContextKey = Symbol.for('studio.verification.context');
+
 // Stub SillyTavern host module imports when running unit tests outside SillyTavern
 registerHooks({
     resolve(specifier, context, nextResolve) {
         if (specifier.endsWith('/extensions.js')) {
-            return { shortCircuit: true, url: 'data:text/javascript,export function getContext(){return null;}' };
+            return { shortCircuit: true, url: 'data:text/javascript,export function getContext(){return globalThis[Symbol.for("studio.verification.context")] ?? null;}' };
         }
+        if (specifier.endsWith('/preset-manager.js')) return { shortCircuit: true, url: 'data:text/javascript,export const getPresetManager = () => null;' };
+        if (specifier.endsWith('/slash-commands.js')) return { shortCircuit: true, url: 'data:text/javascript,export const CONNECT_API_MAP = {};' };
+        if (specifier.endsWith('/openai.js')) return { shortCircuit: true, url: 'data:text/javascript,export const getChatCompletionModel = () => "", model_list = [], proxies = [], settingsToUpdate = {};' };
         return nextResolve(specifier, context);
     },
 });
 
 import { computeTextDiff, extractProse, summarizeChangesForAI, tokenizeText } from '../src/diff-engine.js';
+import { createStudioDiagnostics, describeStudioConfig, describeStudioError, describeStudioStatus, readStudioFloorDiagnostic } from '../src/studio-diagnostics.js';
 import { escapeHtml, normalizeExperienceMode, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
 const {
     findTurnUserInput,
@@ -65,7 +71,8 @@ const {
     createStoryOracleBridge,
     inspectStoryOracleStatus,
 } = await import('../src/story-oracle-defer.js');
-const { compareSemver } = await import('../src/updater.js');
+const { compareSemver, REPO_URL } = await import('../src/updater.js');
+const { createModelRouting, ttAgentRequiresTransportRewrite } = await import('../model-routing.js');
 const { composedFeedback, ensureFeedbackLibrary, rebindPreset } = await import('../feedback-library.js');
 const {
     BUILTIN_FEEDBACK_PRESETS,
@@ -182,6 +189,47 @@ test('ai-analyzer parser extracts <next_advice>, <diagnosis>, <optimized_prompt>
 });
 
 console.log('\n4) Extension Packaging & Relative Import Depth Integrity');
+test('Studio diagnostics keep the current floor provenance and omit text, prompts and credentials', () => {
+    const key = 'auto_rewrite_revision';
+    const old = { id: 'rewrite-old-1', rewrittenSwipe: 0 };
+    const final = { id: 'rewrite-new-2', rewrittenSwipe: 2, sourceSwipe: 1, critique: 'private-critique' };
+    const message = { swipes: ['private-old', 'private-draft', 'private-final'], swipe_id: 2,
+        swipe_info: [{ extra: { [key]: old } }, { extra: { [key]: structuredClone(old) } }],
+        extra: { [key]: final }, mes: 'private-chat' };
+    const floor = readStudioFloorDiagnostic(message, 1505, key);
+    assert.deepEqual(floor.pages, [
+        { page: 1, revisionId: 'rewrite-old-1', recordedPage: 1, sourcePage: null },
+        { page: 2, revisionId: 'rewrite-old-1', recordedPage: 1, sourcePage: null },
+        { page: 3, revisionId: 'rewrite-new-2', recordedPage: 3, sourcePage: 2 },
+    ]);
+    const config = describeStudioConfig({
+        auto: true, pipelineMode: 'dual',
+        rewriterApiPresetId: 'custom-test',
+        rewriterApiPresets: [{ id: 'custom-test', url: 'https://private-host.invalid', key: 'private-key', model: 'private-model' }],
+        critic: { apiMode: 'custom_openai', systemPrompt: 'private-prompt', customApi: { url: 'https://private-critic.invalid' } },
+    });
+    assert.equal(config.rewriter.route, 'plugin-preset');
+    assert.equal(config.rewriter.keyConfigured, true);
+    assert.equal(config.critic.mode, 'custom_openai');
+    const error = describeStudioError({ message: 'HTTP 429 https://private-host.invalid private-key' });
+    assert.deepEqual(error, { kind: 'http', httpStatus: 429 });
+    assert.equal(describeStudioStatus('重写稿已收到 · 等待千千结处理记忆'), 'waiting-memory-to-save');
+    assert.doesNotMatch(JSON.stringify({ floor, config, error }), /private|custom-test/);
+});
+
+test('Studio diagnostics deduplicate unchanged retries, cap the session log and clear on demand', () => {
+    const diagnostic = createStudioDiagnostics();
+    diagnostic.record('queue-wait', { floor: 1, reason: 'waiting-memory' });
+    diagnostic.record('queue-wait', { floor: 1, reason: 'waiting-memory' });
+    assert.equal(diagnostic.list().length, 1);
+    for (let floor = 0; floor < 45; floor++) diagnostic.record('queued', { floor });
+    assert.equal(diagnostic.list().length, 40);
+    assert.equal(diagnostic.list().at(0).floor, 5);
+    assert.equal(diagnostic.list().at(-1).floor, 44);
+    diagnostic.reset();
+    assert.deepEqual(diagnostic.list(), []);
+});
+
 test('manifest.json fields & referenced files exist', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
     assert.equal(manifest.js, 'index.js');
@@ -431,6 +479,8 @@ test('combineCrossPassResults catches position bias when judge always praises ri
 
 console.log('\n8) Mobile Responsive & Version Sync Guard Tests');
 test('manifest.json version matches updater.js CURRENT_VERSION and mobile CSS contracts hold', () => {
+    assert.equal(REPO_URL, 'https://github.com/jgu75968-boop/SillyTavern-Auto-Rewrite-Studio');
+    assert.equal(compareSemver('5.2.1-tt.4', '5.2.1-tt.3'), 1);
     const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'manifest.json'), 'utf8'));
     const updaterSrc = fs.readFileSync(path.join(rootDir, 'src/updater.js'), 'utf8');
     assert.ok(updaterSrc.includes(`CURRENT_VERSION = '${manifest.version}'`), 'manifest.json and updater.js version mismatch');
@@ -798,6 +848,39 @@ test('applyRewriterExtensionPrompts injects slotted prompts with macro sub, tool
     assert.equal(job.extraPromptArmed, false);
 });
 
+test('unified rewrites send the original player message independently of chat input regex', () => {
+    const original = '我问，可不可以不带伞就回去？\n我还没有决定。';
+    const chat = [{ is_user: true, mes: original }, { mes: '对方听她说完。' }];
+
+    for (const type of ['normal', 'swipe']) {
+        const extensionPrompts = {};
+        const ctx = { chat, extensionPrompts, setExtensionPrompt(key, value, position, depth, scan, role) {
+            extensionPrompts[key] = { value, position, depth, scan, role };
+        } };
+        const job = {
+            id: type,
+            index: 1,
+            inplace: type === 'swipe',
+            turnUserInput: original,
+            extraPromptPlan: buildRewriterPromptPlan({}, 'unified'),
+        };
+
+        const { keys } = applyRewriterExtensionPrompts(ctx, job, type);
+        assert.equal(keys.length, 1);
+        const { value, position, depth, scan, role } = extensionPrompts[keys[0]];
+        assert.ok(value.includes(`【本轮玩家原话】\n${original}\n`));
+        assert.ok(value.includes('否定、疑问、条件'));
+        assert.deepEqual({ position, depth, scan, role }, { position: 1, depth: 0, scan: false, role: 0 });
+        assert.equal(chat[0].mes, original);
+
+        clearRewriterExtraPrompts(ctx, job);
+        assert.deepEqual(extensionPrompts, {});
+
+        job.turnUserInput = '';
+        assert.equal(applyRewriterExtensionPrompts(ctx, job, type).applied, 0);
+    }
+});
+
 test('applyTailRewriterPrompts appends after preset CoT, strips trailing assistant prefill safely, and ignores disarmed jobs', () => {
     const tpl = createEntryFromTemplate('skip_cot');
     const settings = {
@@ -877,14 +960,15 @@ test('experienceMode normalizes cleanly, quick CoT toggle stays safe, and switch
     assert.equal(buildRewriterPromptPlan(cfg, 'dual').stripTrailingPrefill, false);
 
     // Static lifecycle & UI contracts
-    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8').replaceAll('\r\n', '\n');
     assert.ok(idxJs.includes('job.generationFinished = true;\n            clearRewriterExtraPrompts(getContext(), job);'), 'extra prompts must clear immediately after generation before finishMvu');
     assert.ok(idxJs.includes('!running.inplace && running.generating && options?.automatic_trigger'), 'fallback re-arm must not fire for unexpected inplace generations');
 
     const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
     const wbCss = fs.readFileSync(path.join(rootDir, 'workbench.css'), 'utf8');
-    const switchIdx = wbJs.indexOf('id="rw_exp_switch"');
-    const autoIdx = wbJs.indexOf('id="rw_auto_toggle"');
+    const markup = wbJs.replaceAll('\r\n', '\n');
+    const switchIdx = markup.indexOf('id="rw_exp_switch"');
+    const autoIdx = markup.indexOf('id="rw_auto_toggle"');
     assert.ok(switchIdx > 0 && autoIdx > switchIdx && (autoIdx - switchIdx) < 600, 'rw_exp_switch must sit beside rw_auto_toggle');
     assert.ok(wbJs.includes('data-exp-mode="easy"') && wbJs.includes('data-exp-mode="pro"'));
     assert.ok(wbJs.includes('rw_easy_home_card') && wbJs.includes('rw-pro-only') && wbJs.includes('rw-easy-only'));
@@ -894,6 +978,59 @@ test('experienceMode normalizes cleanly, quick CoT toggle stays safe, and switch
 });
 
 console.log('\n17) Independent Chat Completion Preset Routing Tests');
+const agentCapableHost = tryGetJson => ({ api: { agent: { profiles: { load() {} } }, extension: { store: { tryGetJson } } } });
+const normalNative = await ttAgentRequiresTransportRewrite(agentCapableHost(async request => {
+    assert.deepEqual(request, { namespace: 'agent-system', key: 'settings' });
+    return { found: true, value: { agentModeEnabled: false } };
+}));
+const unsetAgent = await ttAgentRequiresTransportRewrite(agentCapableHost(async () => ({ found: false })));
+const activeAgent = await ttAgentRequiresTransportRewrite(agentCapableHost(async () => ({ found: true, value: { agentModeEnabled: true } })));
+const missingAgentSettings = await ttAgentRequiresTransportRewrite(agentCapableHost(async () => { throw new Error('Unavailable'); }));
+test('TT independent API can use native swipe with Agent off; an active or unreadable Agent setting keeps its request-local transport', () => {
+    assert.deepEqual([normalNative, unsetAgent, activeAgent, missingAgentSettings], [false, false, true, true]);
+});
+
+test('native and temporary-turn independent requests keep the assembled preset and the prepared recall in request-scoped prompts', () => {
+    const extensionPrompts = {};
+    const job = { id: 'proof', knotsRecall: { recallText: '已选旧事', prequelText: '已选前情', depth: 2 } };
+    const ctx = { mainApi: 'openai', extensionPrompts,
+        setExtensionPrompt(key, text, position, depth, _scan, role) { extensionPrompts[key] = { text, position, depth, role }; },
+        eventTypes: { CHAT_COMPLETION_SETTINGS_READY: 'settings-ready' },
+        eventSource: {
+            makeLast(_event, listener) { this.listener = listener; },
+            removeListener(_event, listener) { assert.equal(this.listener, listener); this.listener = null; },
+        },
+    };
+    globalThis[testContextKey] = ctx;
+    try {
+        for (const type of ['swipe', 'normal']) {
+            applyRewriterExtensionPrompts(ctx, job, type);
+            assert.deepEqual(Object.values(extensionPrompts), [
+                { text: '已选前情', position: 1, depth: 2, role: 0 },
+                { text: '已选旧事', position: 1, depth: 2, role: 0 },
+            ]);
+            const lease = createModelRouting().acquire({
+                rewriterApiPresetId: 'fixture',
+                rewriterApiPresets: [{ id: 'fixture', url: 'https://example.test/v1', key: 'test-only', model: 'writer' }],
+            }, request => request.type === type);
+            const prompt = [{ role: 'system', content: '事先组装的预设正文' }];
+            const unrelated = { type: 'quiet', messages: prompt };
+            ctx.eventSource.listener(unrelated);
+            assert.deepEqual(unrelated, { type: 'quiet', messages: prompt });
+            const request = { type, messages: prompt };
+            ctx.eventSource.listener(request);
+            lease.assertApplied();
+            assert.equal(request.messages, prompt);
+            assert.equal(request.model, 'writer');
+            assert.equal(request.proxy_password, 'test-only');
+            assert.equal(ctx.proxy_password, undefined);
+            lease.release();
+            clearRewriterExtraPrompts(ctx, job);
+            assert.deepEqual(extensionPrompts, {});
+        }
+    } finally { delete globalThis[testContextKey]; }
+});
+
 test('preset-routing isolates preset fields from connection fields, swaps cleanly, supports promptsOnly, and restores losslessly', () => {
     const mockSettingsToUpdate = {
         chat_completion_source: ['#chat_completion_source', 'chat_completion_source', false, true],

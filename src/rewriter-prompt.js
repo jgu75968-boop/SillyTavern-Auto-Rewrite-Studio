@@ -266,6 +266,70 @@ export function clearRewriterExtraPrompts(ctx, job, { keepArmed = false } = {}) 
     if (!keepArmed) job.extraPromptArmed = false;
 }
 
+function formatTurnUserInput(text) {
+    return `重写本轮时，以【本轮玩家原话】确定玩家已经说过的话和做过的事。保留原话的否定、疑问、条件和未作出的决定。其他角色可以依照设定回应，玩家的台词、承诺和后续行动由玩家决定。以原话核对初稿和修改意见中提到的玩家言行。
+
+【本轮玩家原话】
+${text}
+【本轮玩家原话结束】`;
+}
+
+export const TT_REWRITE_TASK_END = '【Studio 编辑任务结束】';
+
+export function buildTtRewriteTask(job, { draft, feedback, substitute }) {
+    const entries = job.extraPromptPlan?.entries ?? [];
+    const skipCotTexts = [];
+    const extra = entries.map(entry => {
+        const text = String(substitute(entry.content) ?? '').trim();
+        if (entry.id === 'rw-inj-default-skip-cot' || REWRITER_PROMPT_TEMPLATES.some(template =>
+            (template.key === 'skip_cot' || template.key === 'skip_cot_keep_mvu')
+            && (entry.name === template.name || entry.content === template.content))) {
+            skipCotTexts.push(text);
+        }
+        return text;
+    });
+    const prefix = [
+        '【Studio 编辑任务】\n请修改本轮助手初稿，按照下面的意见交付修改后的回复。',
+        job.turnUserInput && formatTurnUserInput(job.turnUserInput),
+        draft && `【助手初稿】\n${draft}\n【助手初稿结束】`,
+        `【本轮修改意见】\n${feedback}\n【本轮修改意见结束】`,
+    ].filter(Boolean).join('\n\n');
+    return {
+        text: [prefix, ...extra.filter(Boolean), TT_REWRITE_TASK_END].join('\n\n'),
+        extraOffset: prefix.length,
+        hasExtraPrompts: entries.length > 0,
+        skipCotTexts,
+    };
+}
+
+export function inspectTtSkipCotInstruction(messages, task) {
+    if (!task) return 'unverified';
+    if (!task.skipCotTexts.length) return task.hasExtraPrompts ? 'unverified' : 'not-configured';
+    const prefix = task.text.slice(0, task.extraOffset);
+    const included = messages.some(message => {
+        if (message?.role !== 'user') return false;
+        const parts = Array.isArray(message.content) ? message.content.map(part => part?.text) : [message.content];
+        return parts.some(text => {
+            if (typeof text !== 'string') return false;
+            const taskStart = text.lastIndexOf(prefix);
+            if (taskStart < 0) return false;
+            const extraStart = taskStart + prefix.length;
+            const end = text.indexOf(TT_REWRITE_TASK_END, extraStart);
+            if (end < 0) return false;
+            const extra = text.slice(extraStart, end);
+            return task.skipCotTexts.some(instruction => instruction && extra.includes(instruction));
+        });
+    });
+    return included ? 'included' : 'missing';
+}
+
+export function isTtRewriteAnchor(chat, index, messageId, ignoreSymbol) {
+    // Match the last real user row in TT's Chat Completion projection.
+    const user = chat.findLast(message => message.is_user && message.role !== 'tool'
+        && !message.extra?.[ignoreSymbol] && message.extra?.type !== 'narrator');
+    return Boolean(user && user[messageId] === index);
+}
+
 export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
     fallbackTailToInChat = false,
     promptTypes = DEFAULT_PROMPT_TYPES,
@@ -279,15 +343,17 @@ export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
     job.extraInjectionKeys = [];
 
     const plan = job.extraPromptPlan;
-    if (!plan?.enabled || typeof ctx?.setExtensionPrompt !== 'function') {
+    if (typeof ctx?.setExtensionPrompt !== 'function') {
         return { applied: 0, keys: [] };
     }
 
-    const items = fallbackTailToInChat
-        ? [...plan.extEntries, ...plan.tailEntries.map(e => ({ ...e, position: 'in_chat', depth: 0 }))]
-        : [...plan.extEntries];
+    const items = plan?.enabled && !job.preserveTtPreset ? [...plan.extEntries] : [];
+    if (plan?.enabled && !job.preserveTtPreset && fallbackTailToInChat) {
+        items.push(...plan.tailEntries.map(entry => ({ ...entry, position: 'in_chat', depth: 0 })));
+    }
 
-    if (!items.length) return { applied: 0, keys: [] };
+    const knots = job.knotsRecall;
+    if (!items.length && !job.turnUserInput && !knots?.recallText && !knots?.prequelText) return { applied: 0, keys: [] };
 
     let baseDepth = 0;
     if (job.inplace && type !== 'swipe' && Array.isArray(ctx.chat) && Number.isInteger(job.index)) {
@@ -300,6 +366,13 @@ export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
         : text => text;
 
     const keys = [];
+    job.extraInjectionKeys = keys;
+    for (const [slot, text] of [['prequel', knots?.prequelText], ['recall', knots?.recallText]]) {
+        if (!text) continue;
+        const key = `auto_rewrite_${job.id}_qqj_${slot}`;
+        keys.push(key);
+        ctx.setExtensionPrompt(key, text, promptTypes.IN_CHAT, knots.depth, false, promptRoles.SYSTEM);
+    }
     for (let i = 0; i < items.length; i++) {
         const entry = items[i];
         const text = String(substitute(entry.content) ?? '').trim();
@@ -312,12 +385,18 @@ export function applyRewriterExtensionPrompts(ctx, job, type = 'swipe', {
         keys.push(key);
     }
 
-    job.extraInjectionKeys = keys;
+    if (job.turnUserInput && !job.preserveTtPreset) {
+        // Chat-history regex can remove the real turn after Studio adds feedback as a user message.
+        const key = `auto_rewrite_${job.id}_player_input`;
+        ctx.setExtensionPrompt(key, formatTurnUserInput(job.turnUserInput), promptTypes.IN_CHAT, baseDepth, false, promptRoles.SYSTEM);
+        keys.push(key);
+    }
+
     return { applied: keys.length, keys };
 }
 
 export function applyTailRewriterPrompts(chatMessages, job, { substituteParams } = {}) {
-    if (!Array.isArray(chatMessages) || !job?.extraPromptArmed || !job?.extraPromptPlan?.enabled) {
+    if (!Array.isArray(chatMessages) || job?.preserveTtPreset || !job?.extraPromptArmed || !job?.extraPromptPlan?.enabled) {
         return { mutated: false, strippedPrefills: 0, appended: 0 };
     }
 

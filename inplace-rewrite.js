@@ -2,10 +2,14 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { REVISION, keyOf } from './revisions.js';
+import { REVISION, keyOf, saveCompletedRewrite, saveRewriteChat, prepareDraftRemoval, applyDraftRemoval,
+    rollbackDraftRemoval, markDraftRemovalSaved, notifyDraftRemoval } from './revisions.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
+import { describeSavedFieldChanges } from './src/studio-diagnostics.js';
+import { buildTtRewriteTask } from './src/rewriter-prompt.js';
 
 const TRANSACTION = 'auto_rewrite_inplace';
+const VERIDIS_DIFFS = '__blai_diff_branch_meta';
 const clone = value => structuredClone(value);
 const info = message => ({ send_date: message.send_date, gen_started: message.gen_started,
     gen_finished: message.gen_finished, extra: clone(message.extra ?? {}) });
@@ -105,10 +109,15 @@ export function updateInplacePrompts(job, type = 'swipe') {
     const tail = getContext().chat.slice(job.index);
     const depth = type === 'swipe' ? 0 : tail.filter(m => !m.is_system || Array.isArray(m.extra?.tool_invocations)).length;
     const feedback = getRegexedString(job.inplaceFeedback, regex_placement.USER_INPUT, { isPrompt: true, depth });
+    const draft = job.skipInplaceDraft ? '' : getRegexedString(job.original.mes,
+        regex_placement.AI_OUTPUT, { isPrompt: true, depth: depth + 1 });
+    if (job.preserveTtPreset) {
+        job.ttRewriteTask = buildTtRewriteTask(job, { draft, feedback, substitute: text => getContext().substituteParams(text) });
+        return;
+    }
     if (job.skipInplaceDraft) {
         delete getContext().extensionPrompts[job.injectionKeys[0]];
     } else {
-        const draft = getRegexedString(job.original.mes, regex_placement.AI_OUTPUT, { isPrompt: true, depth: depth + 1 });
         // Native CC in-chat injection visits newest first (user, assistant), then
         // inserts at the start of chatHistory: assistant draft -> user feedback.
         getContext().setExtensionPrompt(job.injectionKeys[0], draft, core.extension_prompt_types.IN_CHAT,
@@ -172,7 +181,7 @@ export async function prepareInplace(job, feedback) {
     if (job.mvu && job.original.variables?.[job.attempt.swipeId]) {
         source.variables[job.attempt.swipeId] = clone(job.original.variables[job.attempt.swipeId]);
     }
-    updateInplacePrompts(job);
+    if (!job.preserveTtPreset) updateInplacePrompts(job);
     await ctx.saveChat();
 }
 
@@ -237,6 +246,60 @@ export function rememberStoppedInplace(job) {
         timing: clone(job.timing), automatic: job.automatic };
 }
 
+function supportsCombinedTtSave() {
+    return Boolean(globalThis.__TAURITAVERN__)
+        && (typeof core.enqueueChatSave === 'function' || typeof core.persistedChatMetadata === 'function');
+}
+
+export async function waitForPendingTtSave(job) {
+    if (!supportsCombinedTtSave() || !job.removeDraftAfterAutoRewrite || job.stopRequested || job.cancelled
+        || !core.isChatSaving || typeof core.enqueueChatSave !== 'function') return;
+    const startedAt = performance.now();
+    // Wait behind earlier saves without holding the host queue while saving ourselves.
+    await core.enqueueChatSave(() => {});
+    job.recordSaveStep?.('wait-tt-save-queue', startedAt);
+}
+
+function chatMetadataForSave(ctx) {
+    if (typeof core.persistedChatMetadata === 'function') return core.persistedChatMetadata();
+    const metadata = { ...ctx.chatMetadata };
+    delete metadata.lastInContextMessageId;
+    return metadata;
+}
+
+function captureSavedChat(ctx) {
+    return {
+        metadata: JSON.stringify(chatMetadataForSave(ctx)),
+        messages: Array.from(ctx.chat, message => JSON.stringify(message)),
+    };
+}
+
+function prepareVeridisDraftDiffRemoval(message, removed) {
+    const table = message[VERIDIS_DIFFS];
+    const branch = `swipe:${removed}`;
+    if (!table || typeof table !== 'object' || Array.isArray(table)) return null;
+    const keys = Object.keys(table);
+    // With no branch to shift, the later Veridis deletion listener is a no-op.
+    if (!keys.includes(branch) || keys.some(key => key !== branch && /^swipe:\d+$/.test(key) && Number(key.slice(6)) >= removed)) return null;
+    const next = { ...table };
+    delete next[branch];
+    return { branch, entry: table[branch], next: keys.length === 1 ? undefined : next };
+}
+
+function describeChatChangesAfterSave(ctx, snapshot) {
+    const metadata = describeSavedFieldChanges(snapshot.metadata, JSON.stringify(chatMetadataForSave(ctx)));
+    const messages = [];
+    let changedMessageCount = 0;
+    for (let index = 0; index < Math.max(snapshot.messages.length, ctx.chat.length); index++) {
+        const before = snapshot.messages[index];
+        const after = JSON.stringify(ctx.chat[index]);
+        if (before === after) continue;
+        changedMessageCount++;
+        if (messages.length < 8) messages.push({ floor: index, fields: describeSavedFieldChanges(before, after) });
+    }
+    return { metadata, messages, changedMessageCount, messageCountChanged: snapshot.messages.length !== ctx.chat.length };
+}
+
 export async function commitInplace(job, result) {
     if (!ownsInplace(job, {
         expectedSwipe: job.expectedResultSwipe ?? null,
@@ -276,6 +339,7 @@ export async function commitInplace(job, result) {
     final.swipes = [...original.swipes, final.mes];
     final.swipe_id = original.swipes.length;
     final.swipe_info = [...original.swipe_info, info(final)];
+    const draftInfo = final.swipe_info[job.attempt.swipeId];
     mergeSwipeVariables(original, result, final);
     commitMvu(job, final);
     // Keep the original message object and ID. Subscribers see an update/swipe,
@@ -285,21 +349,108 @@ export async function commitInplace(job, result) {
     if (ctx.chat.length > job.index + 1) ctx.chat.splice(job.index + 1);
     job.settled = true;
     clearInplacePrompts(job);
-    ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
-    await ctx.saveChat();
+    const isCurrent = () => {
+        const active = getContext();
+        return keyOf(active) === job.key && active.chat === ctx.chat && active.chat[job.index] === job.source;
+    };
+    const addMessage = () => ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
+    // TT publishes the whole chat as one transaction. Include a proven removal
+    // in that transaction and save again only if the notification hooks changed it.
+    let removal = null;
+    let saveReason = job.draftCleanupRequested ? 'draft-not-proven' : 'not-requested';
+    if (job.removeDraftAfterAutoRewrite) {
+        if (!supportsCombinedTtSave()) saveReason = 'host-save-api-unavailable';
+        else if (core.isChatSaving) saveReason = 'tt-save-queue-busy';
+        else {
+            removal = prepareDraftRemoval(job, job.source, draftInfo);
+            saveReason = removal ? 'combined' : job.draftCleanupResult;
+        }
+    }
+    job.recordSavePlan?.(saveReason);
+    const veridisDiff = removal && prepareVeridisDraftDiffRemoval(job.source, removal.removed);
+    let snapshot;
+    try {
+        if (removal) {
+            applyDraftRemoval(ctx, job.source, removal);
+            if (veridisDiff) {
+                if (veridisDiff.next) job.source[VERIDIS_DIFFS] = veridisDiff.next;
+                else delete job.source[VERIDIS_DIFFS];
+            }
+            snapshot = captureSavedChat(ctx);
+        } else {
+            addMessage();
+        }
+        await saveRewriteChat(ctx, job, removal ? 'save-rewrite-and-remove-draft' : 'save-rewrite');
+    } catch (error) {
+        if (removal && rollbackDraftRemoval(job.source, removal) && veridisDiff
+            && job.source[VERIDIS_DIFFS] === veridisDiff.next) {
+            job.source[VERIDIS_DIFFS] = { ...veridisDiff.next, [veridisDiff.branch]: veridisDiff.entry };
+        }
+        throw error;
+    }
+    if (removal) markDraftRemovalSaved(job, removal);
+    const displayStartedAt = performance.now();
+    if (!isCurrent()) return;
+    const phases = [];
+    let previousMetadata = snapshot?.metadata;
+    let previousMessage = snapshot?.messages[job.index];
+    const recordPhase = phase => {
+        if (!snapshot || !job.recordSaveChanges) return;
+        const metadata = JSON.stringify(chatMetadataForSave(ctx));
+        const message = JSON.stringify(job.source);
+        const metadataFields = describeSavedFieldChanges(previousMetadata, metadata);
+        const messageFields = describeSavedFieldChanges(previousMessage, message);
+        if (metadataFields.length || messageFields.length) phases.push({ phase, metadata: metadataFields, message: messageFields });
+        previousMetadata = metadata;
+        previousMessage = message;
+    };
+    recordPhase('during-first-save');
+    if (removal) addMessage();
+    if (typeof core.finalizeMessageContent === 'function') {
+        await core.finalizeMessageContent(job.index);
+        if (!isCurrent()) return;
+    }
+    recordPhase('render-message');
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, job.index);
-    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+    if (!isCurrent()) return;
+    recordPhase('MESSAGE_UPDATED');
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SWIPED, job.index);
-    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
+    if (!isCurrent()) return;
+    recordPhase('MESSAGE_SWIPED');
+    if (removal) {
+        await notifyDraftRemoval(ctx, job, job.source, removal, false);
+        if (!isCurrent()) return;
+        recordPhase('MESSAGE_SWIPE_DELETED');
+    }
     job.source.swipes[job.source.swipe_id] = job.source.mes;
     job.source.swipe_info[job.source.swipe_id] = info(job.source);
-    await ctx.saveChat();
+    recordPhase('studio-sync-current-swipe');
+    job.recordSaveStep?.('render-and-notify', displayStartedAt);
+    if (!snapshot) return saveCompletedRewrite(ctx, job, job.source, draftInfo);
+    const pending = describeChatChangesAfterSave(ctx, snapshot);
+    const supplementalSave = Boolean(pending.metadata.length || pending.changedMessageCount || pending.messageCountChanged);
+    job.recordSaveChanges?.({
+        supplementalSave, phases, pending,
+        ...(veridisDiff ? { includedInFirstSave: [`$.${VERIDIS_DIFFS}[${JSON.stringify(veridisDiff.branch)}]`] } : {}),
+    });
+    if (supplementalSave) await saveRewriteChat(ctx, job, 'save-final-swipes');
 }
 
 export async function restoreInplace(job) {
     clearInplacePrompts(job);
     const ctx = getContext();
     if (keyOf(ctx) !== job.key || ctx.chat[job.index] !== job.source) return false;
+    if (job.preserveExternalSwipe) {
+        // A host edit or explicit swipe took ownership. Clear only our recovery
+        // markers; restoring the old message object here would undo that action.
+        for (const extra of [job.source.extra, ...(job.source.swipe_info ?? []).map(entry => entry?.extra)]) {
+            if (extra?.[TRANSACTION]?.id === job.id) delete extra[TRANSACTION];
+            if (extra?.auto_rewrite_mvu?.id === job.id) delete extra.auto_rewrite_mvu;
+        }
+        job.settled = true;
+        await ctx.saveChat();
+        return false;
+    }
     const record = inplaceTransaction(job.source, job.id);
     if (!record && job.mvu) {
         restoreMvu(job);

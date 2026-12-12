@@ -1,17 +1,19 @@
 import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { getPresetManager } from '../../../preset-manager.js';
-import { promptManager, settingsToUpdate } from '../../../openai.js';
-import { SWIPE_STATE } from '../../../constants.js';
+import * as chatCompletion from '../../../openai.js';
+import * as promptManagerTypes from '../../../PromptManager.js';
+import { IGNORE_SYMBOL, SWIPE_STATE } from '../../../constants.js';
 import { hasPendingFileAttachment } from '../../../chats.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
 import { createWorkbenchUI } from './src/workbench-ui.js';
-import { createModelRouting } from './model-routing.js';
+import { createModelRouting, ttAgentRequiresTransportRewrite } from './model-routing.js';
 import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacter, rebindPreset } from './feedback-library.js';
-import { createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
+import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
-    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
+    recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace,
+    waitForPendingTtSave } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
 import { DEFAULT_CRITIC_SYSTEM_PROMPT, DEFAULT_DUAL_HANDOFF_TEMPLATE, buildRewriteInstructionFromCritique, findTurnUserInput, runCriticStage } from './src/critic-engine.js';
 import {
@@ -41,10 +43,28 @@ import {
     applyTailRewriterPrompts,
     buildRewriterPromptPlan,
     clearRewriterExtraPrompts,
+    inspectTtSkipCotInstruction,
+    isTtRewriteAnchor,
     normalizeRewriterPromptSettings,
+    TT_REWRITE_TASK_END,
 } from './src/rewriter-prompt.js';
 import { createPresetRouting } from './src/preset-routing.js';
 import { describeAuxConfig } from './src/aux-api.js';
+import {
+    compareTtRequestStructure,
+    createStudioDiagnostics,
+    createTtSaveQueueObserver,
+    readTtRequestStructure,
+    readTtRequestTimings,
+    readTimingFields,
+    TT_QUEUE_SAMPLE_MS,
+    describeStudioConfig,
+    describeStudioError,
+    describeStudioGeneration,
+    describeStudioStatus,
+    readStudioFloorDiagnostic,
+} from './src/studio-diagnostics.js';
+import { CURRENT_VERSION } from './src/updater.js';
 import {
     DEFAULT_FEEDBACK,
     DEFAULT_FEEDBACK_NAME,
@@ -61,13 +81,25 @@ const LEGACY_FEEDBACK_SIGNATURE = '先谈谈你的分析，1500字左右，使�
 let installed = false;
 let ui;
 let cycle;
+let normalRewriteCseHold;
+let lastRecordedKnotsBlocker;
 let pending;
+let starting;
 let running;
 let scheduler;
 let storyOracleBridge;
 let sequence = 0;
 let mvuReadyAt = 0;
 let status = '等待下一次生成';
+let diagnosticStatus = 'idle';
+let observedTtGeneration;
+let observedKnotsWrite = false;
+const diagnostics = createStudioDiagnostics(512);
+const ttSaveQueue = createTtSaveQueueObserver({
+    readBusy: () => core.isChatSaving,
+    isActive: () => Boolean(observedTtGeneration || pending || starting || running || observedKnotsWrite),
+    record: (details, at) => diagnostics.record('tt-save-queue', details, at),
+});
 const subscriptions = [];
 const registeredCommands = [];
 const quickDrafts = new Map();
@@ -75,8 +107,8 @@ const routing = createModelRouting();
 const presetRouting = createPresetRouting({
     getContext,
     getPresetManager,
-    settingsToUpdate,
-    getPromptManager: () => promptManager,
+    settingsToUpdate: chatCompletion.settingsToUpdate,
+    getPromptManager: () => chatCompletion.promptManager,
 });
 const streamGuard = createStaleStreamGuard();
 
@@ -116,12 +148,15 @@ export function normalizeSettings(raw) {
     let changed = false;
 
     if (typeof target.auto !== 'boolean') { target.auto = false; changed = true; }
+    if (typeof target.removeDraftAfterAutoRewrite !== 'boolean') { target.removeDraftAfterAutoRewrite = false; changed = true; }
     if (typeof target.feedback !== 'string' || !target.feedback.trim()) {
         target.feedback = DEFAULT_FEEDBACK;
         changed = true;
     }
     if (typeof target.profileId !== 'string') { target.profileId = ''; changed = true; }
     if (typeof target.model !== 'string') { target.model = ''; changed = true; }
+    if (typeof target.rewriterApiPresetId !== 'string') { target.rewriterApiPresetId = ''; changed = true; }
+    if (!Array.isArray(target.rewriterApiPresets)) { target.rewriterApiPresets = []; changed = true; }
     if (typeof target.rewriterPreset !== 'string') { target.rewriterPreset = ''; changed = true; }
     if (typeof target.rewriterPresetPromptsOnly !== 'boolean') { target.rewriterPresetPromptsOnly = false; changed = true; }
 
@@ -340,16 +375,220 @@ function isIdle(ctx = getContext()) {
     return !rewriteBlocker(ctx);
 }
 
+function knotsBusyReason() {
+    return document.getElementById('qqj-fab-host')?.shadowRoot?.querySelector('button[aria-busy="true"]')
+        ? '等待千千结处理记忆' : '';
+}
+
+function knotsRewriteBlocker(ctx, messageId, message) {
+    const bridge = globalThis.qqj_v3_public_bridge_v1;
+    if (!globalThis.__TAURITAVERN__ || typeof bridge?.getStudioRewriteBlocker !== 'function') return undefined;
+    try {
+        const reason = bridge.getStudioRewriteBlocker({ chat: ctx.chat, messageId, message });
+        if (typeof reason === 'string') {
+            if (!reason) lastRecordedKnotsBlocker = null;
+            return reason;
+        }
+    } catch { /* Keep the existing busy check when the bridge cannot answer. */ }
+    return knotsBusyReason();
+}
+
 function setStatus(text) {
     status = text;
+    const code = describeStudioStatus(text);
+    if (code) {
+        diagnosticStatus = code;
+        diagnostics.record('status', { floor: running?.index ?? pending?.index ?? null, code });
+    }
     ui?.refresh();
+}
+
+async function readDiagnostics(floorIndex) {
+    const ctx = getContext();
+    const key = chatKey(ctx);
+    const index = Number.isInteger(floorIndex) && floorIndex >= 0 ? floorIndex
+        : running?.index ?? pending?.index ?? ctx.chat.findLastIndex(message => message && !message.is_user && !message.is_system);
+    let message = ctx.chat[index];
+    let swipeReadError = null;
+    if (message?.tt_swipe_cold && typeof core.hydrateChatMessageSwipes === 'function') {
+        try { await core.hydrateChatMessageSwipes(index); }
+        catch (error) { swipeReadError = describeStudioError(error); }
+        if (chatKey() !== key || ctx.chat[index] !== message) {
+            message = null;
+            swipeReadError = { kind: 'target-changed' };
+        }
+    }
+    const current = getContext();
+    const inChat = chatKey(current) === key;
+    const task = inChat && running?.key === key ? running : null;
+    const queued = inChat && pending?.key === key ? pending : null;
+    const generation = inChat && cycle?.key === key ? cycle : null;
+    ttSaveQueue.sample();
+    const events = inChat ? diagnostics.list() : [];
+    const at = Date.now();
+    const isTt = Boolean(globalThis.__TAURITAVERN__);
+    const latestManualRewrite = events.findLast(event => event.event === 'rewrite-started'
+        && event.floor === index && event.automatic === false);
+    const timingStart = Math.max(generation?.startedAt ?? 0, latestManualRewrite?.at ?? 0) || null;
+    const snapshot = {
+        formatVersion: 1,
+        studioVersion: CURRENT_VERSION,
+        capturedAt: new Date(at).toISOString(),
+        host: {
+            platform: isTt ? 'TT' : 'SillyTavern',
+            chatCompletion: current.mainApi === 'openai',
+            singleChat: isSingleChat(current),
+            chatSaving: Boolean(core.isChatSaving),
+            generating: Boolean(core.is_send_press),
+            composerBusy: composerBusy(),
+            generationIdleApi: typeof core.waitForGenerationIdle === 'function',
+            ...(isTt && typeof core.isChatSaving === 'boolean' ? { queueSampleMs: TT_QUEUE_SAMPLE_MS } : {}),
+            messageWriteCoordinator: globalThis[Symbol.for('st.message-write-coordinator.v1')]?.version === 1,
+            knotsBridge: typeof globalThis.qqj_v3_public_bridge_v1?.getStudioRewriteBlocker === 'function',
+            knotsBusyUi: Boolean(knotsBusyReason()),
+            mvuBusy: mvuBusy(),
+        },
+        config: describeStudioConfig(current.extensionSettings?.[KEY] ?? {}),
+        runtime: {
+            status: diagnosticStatus,
+            generation: generation ? { type: describeStudioGeneration(generation.type), eligible: generation.eligible,
+                detectedNewPage: Number.isInteger(generation.newSwipeId) ? generation.newSwipeId + 1 : null,
+                attempted: generation.attempted, startedAt: generation.startedAt } : null,
+            queued: queued ? { floor: queued.index, sourcePage: queued.swipeId + 1, draftProven: queued.removableDraft,
+                waiting: describeStudioStatus(queued.waitReason), writesSettled: Boolean(queued.writesSettled) } : null,
+            active: task ? { floor: task.index, sourcePage: task.attempt.swipeId + 1, automatic: task.automatic,
+                stage: task.stage, path: task.inplace ? 'native-swipe' : task.feedback ? 'feedback-turn' : 'preparing',
+                replyReceived: Boolean(task.replyReceived), cleanup: task.draftCleanupResult ?? null } : null,
+        },
+        floor: readStudioFloorDiagnostic(message, index, REVISION),
+        ...(swipeReadError ? { swipeReadError } : {}),
+        eventsDropped: inChat ? diagnostics.dropped() : 0,
+        events,
+    };
+    if (isTt) snapshot.ttRequestTiming = await readTtRequestTimings(
+        globalThis.__TAURITAVERN__?.api?.dev?.llmApiLogs, timingStart, at);
+    return snapshot;
+}
+
+async function diagnoseOperation(event, run) {
+    try {
+        const result = await run();
+        diagnostics.record(event, { result: 'ok' });
+        return result;
+    } catch (error) {
+        diagnostics.record(event, { result: 'failed', error: describeStudioError(error) });
+        throw error;
+    }
 }
 
 function clearPending() {
     scheduler?.cancel();
     cycle?.notice?.finish(false);
     if (cycle) cycle.notice = null;
+    const hadPending = Boolean(pending);
     pending = null;
+    if (normalRewriteCseHold && !normalRewriteCseHold.attempted) setNormalRewriteCseHold(null);
+    else if (hadPending) notifyRewriteActivity();
+}
+
+function notifyRewriteActivity() {
+    if (!globalThis.__TAURITAVERN__) return;
+    if (installed && (pending || starting || running)) ttSaveQueue.start();
+    globalThis.dispatchEvent(new Event('auto-rewrite-studio:rewrite-activity'));
+}
+
+function setNormalRewriteCseHold(generation) {
+    normalRewriteCseHold = generation;
+    diagnostics.record('auto-cse-hold', { phase: generation ? 'started' : 'finished' });
+    notifyRewriteActivity();
+}
+
+function defersAutomaticCharacterAnalysis(chat) {
+    const hold = normalRewriteCseHold;
+    if (!installed || !hold) return false;
+    const ctx = getContext();
+    if (ctx.chat !== chat || chatKey(ctx) !== hold.key) return false;
+    return !(Number.isSafeInteger(hold.releasedCseFloor) && hold.preparedCseFloor === hold.releasedCseFloor);
+}
+
+function releaseEarlierDeferredCse(hold) {
+    if (hold !== normalRewriteCseHold || !running?.generating || running.generationFinished || !sameJob(running)
+        || hold.rewriteFloor == null || hold.releasedCseFloor != null
+        || !Number.isSafeInteger(hold.deferredCseFloor) || hold.deferredCseFloor >= hold.rewriteFloor
+        || hold.preparedCseFloor !== hold.deferredCseFloor) return;
+    hold.releasedCseFloor = hold.deferredCseFloor;
+    diagnostics.record('auto-cse-hold', { phase: 'resumed-during-stream', floor: hold.releasedCseFloor });
+    notifyRewriteActivity();
+}
+
+function allowDeferredCseDuringRewrite(text) {
+    const job = running;
+    const hold = normalRewriteCseHold;
+    const stream = getContext().streamingProcessor;
+    if (!hold || hold.rewriteFloor != null || !job?.automatic || !job.inplace || !job.generating
+        || hold.id !== job.attempt.cycleId || !job.nativeStarted || job.stopRequested
+        || stream?.type !== 'swipe' || stream.messageId !== job.index || !text?.trim()
+        || !sameJob(job) || !ownsInplace(job)) return;
+    // The owned rewrite already has its model input. Knots still guards the final write.
+    hold.rewriteFloor = job.index;
+    releaseEarlierDeferredCse(hold);
+}
+
+function observeTtGeneration(type) {
+    if (!globalThis.__TAURITAVERN__ || type === 'quiet') return;
+    const generation = { generationType: describeStudioGeneration(type) };
+    observedTtGeneration = generation;
+    diagnostics.record('tt-host-event', { operation: 'generation-started', ...generation,
+        source: running ? 'studio' : 'chat' });
+    ttSaveQueue.start();
+    if (typeof core.waitForGenerationIdle === 'function') {
+        void core.waitForGenerationIdle().then(() => {
+            if (observedTtGeneration !== generation) return;
+            observedTtGeneration = null;
+            diagnostics.record('tt-host-event', { operation: 'generation-idle', ...generation });
+            ttSaveQueue.sample();
+        });
+    }
+}
+
+function stopTtObservation() {
+    observedTtGeneration = null;
+    observedKnotsWrite = false;
+    ttSaveQueue.stop();
+}
+
+function recordKnotsTiming(chat, details) {
+    if (!installed || !globalThis.__TAURITAVERN__) return;
+    const ctx = getContext();
+    if (ctx.chat !== chat) return;
+    const timing = readTimingFields(details);
+    const hold = normalRewriteCseHold;
+    if (hold?.key === chatKey(ctx)) {
+        if (timing.operation === 'cse-prepare' && timing.phase === 'finished') hold.preparedCseFloor = timing.floor;
+        if (timing.operation === 'auto-cse-deferral' && timing.phase === 'deferred') {
+            hold.deferredCseFloor = timing.floor;
+            if (hold.rewriteFloor != null) queueMicrotask(() => releaseEarlierDeferredCse(hold));
+        }
+    }
+    if (timing.operation === 'studio-rewrite-blocker') {
+        const blocker = JSON.stringify([chatKey(ctx), timing.floor, timing.source]);
+        if (blocker === lastRecordedKnotsBlocker) return;
+        lastRecordedKnotsBlocker = blocker;
+    }
+    diagnostics.record('knots-step', timing);
+    if (timing.operation === 'cse-verify-and-save') {
+        observedKnotsWrite = timing.phase === 'started';
+        if (observedKnotsWrite) ttSaveQueue.start();
+        else ttSaveQueue.sample();
+    }
+}
+
+function hasRewriteWork(chat) {
+    if (!installed) return false;
+    const ctx = getContext();
+    if (ctx.chat !== chat) return false;
+    const key = chatKey(ctx);
+    return starting?.key === key || running?.key === key || Boolean(pending && matches(pending, ctx, false));
 }
 
 const beginNotice = () => globalThis[Symbol.for('st.generation-notifications.sequence.v1')]?.begin?.() ?? null;
@@ -392,7 +631,7 @@ function getMultiVersionFloors() {
             return {
                 swipeId: idx,
                 label: `第 ${idx + 1} 版 · ${modeLabel}`,
-                shortLabel: idx === 0 ? '初稿 v1' : `第 ${idx + 1} 版`,
+                shortLabel: idx === 0 && isOriginal ? '初稿 v1' : `第 ${idx + 1} 版`,
                 text,
                 isOriginal,
                 isCurrent: idx === currentSwipe,
@@ -473,6 +712,11 @@ function view() {
     const blocker = rewriteBlocker(ctx);
     const waiting = Boolean(manualWait && reply && manualWait.key === reply.key && manualWait.index === reply.index);
     const busyComposer = composerBusy();
+    const queueBlocker = blocker === '正在保存聊天' && globalThis.__TAURITAVERN__ ? '等待 TT 保存聊天' : blocker;
+    const queueReason = queueBlocker || (busyComposer ? '等待输入框空闲' : pending?.waitReason);
+    const queueStatus = pending && !running && matches(pending, ctx, false)
+        ? ['自动重写已排队', queueReason].filter(Boolean).join(' · ')
+        : '';
     const swipeCount = reply?.message?.swipes?.length || 1;
     const activePipeline = running?.pipelineMode || settings().pipelineMode;
     const savedCritique = activePipeline === 'dual' && !running && reply
@@ -481,7 +725,8 @@ function view() {
     return {
         reply,
         link: running ? null : versionLink(reply),
-        status,
+        status: queueStatus || status,
+        queueStatus,
         busy: Boolean(running),
         stage: running?.stage || '',
         pipelineMode: activePipeline,
@@ -692,20 +937,222 @@ function drainQueue() {
         setStatus('聊天或回复已变化，已取消本次自动重写');
         return;
     }
-    const blocker = rewriteBlocker(ctx);
-    if (blocker) { setStatus(blocker); scheduler?.retry(); return; }
-    if (composerBusy()) { setStatus('输入框有草稿或附件，暂缓自动重写'); scheduler?.retry(); return; }
+    const blockedBy = rewriteBlocker(ctx);
+    if (blockedBy || composerBusy()) {
+        lastRecordedKnotsBlocker = null;
+        diagnostics.record('queue-wait', { floor: attempt.index, reason: blockedBy ? describeStudioStatus(blockedBy) : 'composer' });
+        ui?.refresh();
+        scheduler?.retry();
+        return;
+    }
+    if (attempt.waitingForWrites) return;
+    if (!attempt.writesSettled) {
+        attempt.waitingForWrites = true;
+        void waitForReplyWrites(ctx, attempt).then(() => {
+            if (pending !== attempt) return;
+            attempt.waitingForWrites = false;
+            attempt.writesSettled = true;
+            attempt.waitReason = '';
+            queue();
+        }).catch(error => {
+            if (pending !== attempt) return;
+            diagnostics.record('draft-save-failed', { floor: attempt.index, error: describeStudioError(error) });
+            clearPending();
+            setStatus(`未能确认初稿已保存：${error?.message || error}`);
+        });
+        return;
+    }
+    const knotsBlocker = knotsRewriteBlocker(ctx, attempt.index, attempt.message) ?? knotsBusyReason();
+    if (knotsBlocker) {
+        attempt.waitReason = knotsBlocker;
+        diagnostics.record('queue-wait', { floor: attempt.index, reason: 'waiting-memory' });
+        ui?.refresh();
+        scheduler?.retry(500);
+        return;
+    }
     attempt.text = attempt.message.mes;
-    if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); return; }
+    if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); ui?.refresh(); return; }
     cycle.attempted = true;
     const notice = cycle.notice;
     cycle.notice = null;
     clearPending();
-    void rewrite(attempt, true, notice);
+    void rewrite(attempt, true, notice).finally(() => {
+        if (normalRewriteCseHold?.id === attempt.cycleId) setNormalRewriteCseHold(null);
+    });
+}
+
+async function waitForReplyWrites(ctx, attempt) {
+    // TT can emit GENERATION_ENDED before final rendering and saving the reply.
+    if (typeof core.waitForGenerationIdle === 'function') {
+        attempt.waitReason = '等待酒馆完成首轮生成';
+        diagnostics.record('queue-wait', { floor: attempt.index, reason: 'waiting-host-generation' });
+        ui?.refresh();
+    }
+    await core.waitForGenerationIdle?.();
+    if (pending !== attempt || !matches(attempt, getContext(), false)) return;
+    const writes = globalThis[Symbol.for('st.message-write-coordinator.v1')];
+    // Only drain earlier writes. Generating while holding this lock would deadlock
+    // extensions that write from the host's awaited message events.
+    if (writes?.version === 1) {
+        attempt.waitReason = '等待其他插件完成消息写入';
+        diagnostics.record('queue-wait', { floor: attempt.index, reason: 'waiting-plugin-write' });
+        ui?.refresh();
+        await writes.run(ctx.chat, 'auto-rewrite-studio', () => {});
+    }
+}
+
+function isNewAutomaticDraft(attempt, generation) {
+    if (generation.firstReply) return attempt.index >= generation.startLength && attempt.swipeId === 0;
+    if (generation.type === 'regenerate') {
+        return attempt.message !== generation.startTail && attempt.index >= generation.startLength - 1
+            && attempt.swipeId === 0 && (attempt.message.swipes?.length ?? 0) <= 1;
+    }
+    return attempt.message === generation.startTail && attempt.swipeId === generation.newSwipeId;
+}
+
+function captureAutomaticReply(id, type) {
+    if (pending || running || !settings().auto || !cycle?.eligible || cycle.attempted
+        || type === 'first_message' || type === 'quiet') return;
+    const ctx = getContext();
+    const attempt = latestReply(ctx);
+    if (!attempt || attempt.key !== cycle.key || Number(id) !== attempt.index) return;
+    const stream = ctx.streamingProcessor;
+    if (stream?.messageId === attempt.index && (stream.isStopped || stream.abortController?.signal?.aborted)) return;
+    pending = { ...attempt, cycleId: cycle.id, removableDraft: isNewAutomaticDraft(attempt, cycle) };
+    notifyRewriteActivity();
+    diagnostics.record('queued', { floor: attempt.index, sourcePage: attempt.swipeId + 1, draftProven: pending.removableDraft });
+    cycle.notice ??= beginNotice();
+    ui?.refresh();
+    queue();
+}
+
+// Veridis can ask before dispatching automatic AI cleanup of this exact draft.
+function willAutoRewriteDraft(chat, messageIndex, message) {
+    if (!installed || running || !cycle?.eligible || cycle.attempted) return false;
+    const ctx = getContext();
+    const cfg = ctx.extensionSettings[KEY];
+    if (!cfg?.auto || ctx.chat !== chat || chatKey(ctx) !== cycle.key
+        || messageIndex !== chat.length - 1 || !message || chat[messageIndex] !== message
+        || message.is_user || message.is_system || (pending && !matches(pending, ctx, false))) return false;
+    const attempt = { index: messageIndex, message, swipeId: message.swipe_id ?? 0 };
+    if (cycle.firstReply ? attempt.index < cycle.startLength : !isNewAutomaticDraft(attempt, cycle)) return false;
+    return hasAutomaticRewriteInput(cfg, cycle.key);
+}
+
+function hasAutomaticRewriteInput(cfg, key) {
+    if (!cfg?.auto || (cfg.rewriterApiPresetId && routing.describe(cfg).error)) return false;
+    return cfg.pipelineMode === 'dual' || Boolean(quickDrafts.get(key)?.text.trim() || composedFeedback(cfg).text);
 }
 
 function sameJob(job) {
     return installed && running === job && !job.cancelled && chatKey() === job.key;
+}
+
+function captureTtRewritePrompt(chat, _contextSize, abort, type) {
+    const job = running;
+    if (!job?.preserveTtPreset || !job.generating || type !== job.rewriteRequestType
+        || !sameJob(job) || !ownsInplace(job)) return;
+    const hasAnchor = () => isTtRewriteAnchor(chat, job.turnUserIndex, chatCompletion.CHAT_MESSAGE_ID, IGNORE_SYMBOL);
+    if (!hasAnchor()) {
+        job.ttRewriteError = 'TT 本轮请求缺少对应的玩家原话，无法附入重写任务';
+        abort(true);
+        return;
+    }
+
+    job.restoreTtPromptCollection?.();
+    const manager = chatCompletion.promptManager;
+    const original = manager.getPromptCollection;
+    const restore = () => {
+        if (manager.getPromptCollection === getPromptCollection) manager.getPromptCollection = original;
+    };
+    function getPromptCollection(requestType) {
+        if (requestType !== type) return original.call(this, requestType);
+        restore();
+        const owned = sameJob(job) && ownsInplace(job);
+        job.validateTtRewritePrompt = owned;
+        const collection = original.call(this, requestType);
+        if (owned && hasAnchor() && collection.has('chatHistory')) {
+            collection.add(new promptManagerTypes.Prompt({
+                identifier: `studio-${job.id}`, role: 'user', content: job.ttRewriteTask.text,
+                injection_position: promptManagerTypes.INJECTION_POSITION.ATTACH_EXISTING,
+                attach_role: 'user', attach_index: -1, attach_side: 'end',
+            }));
+        }
+        return collection;
+    }
+    manager.getPromptCollection = getPromptCollection;
+    job.restoreTtPromptCollection = restore;
+}
+
+function observeTtRequestStructure(data) {
+    if (!Array.isArray(data?.messages)) return;
+    const job = running;
+    const manager = chatCompletion.promptManager;
+    try {
+        if (!job) {
+            const ctx = getContext();
+            if (cycle?.eligible && !cycle.attempted && !cycle.draftRequestStructure && ctx.extensionSettings?.[KEY]?.auto
+                && data.type === describeStudioGeneration(cycle.type) && cycle.key === chatKey(ctx)) {
+                cycle.draftRequestStructure = readTtRequestStructure(data, manager);
+            }
+            return;
+        }
+        if (!job.ttRequestReady || job.generationFinished || job.requestStructure
+            || data.type !== job.rewriteRequestType || !sameJob(job)) return;
+        job.requestStructure = {
+            ...compareTtRequestStructure(job.draftRequestStructure, readTtRequestStructure(data, manager)),
+            skipCotInstruction: inspectTtSkipCotInstruction(data.messages, job.ttRewriteTask),
+        };
+        job.draftRequestStructure = null;
+    } catch {
+        // This observer must never interrupt the request.
+    }
+}
+
+async function waitForKnotsWriteWindow(job, ownsTarget, prefix = '', write = null) {
+    while (sameJob(job) && ownsTarget()) {
+        const reason = knotsRewriteBlocker(getContext(), job.index, job.source);
+        if (!reason) return write?.();
+        const waiting = `${prefix}${reason}`;
+        if (status !== waiting) setStatus(waiting);
+        await backgroundDelay(300);
+    }
+    throw new Error('重写已取消或聊天已变化');
+}
+
+function isRewriteOutputPending(chat, messageIndex, message) {
+    const job = running;
+    if (!job?.automatic || !job.generating || job.completed || !sameJob(job)) return false;
+    const ctx = getContext();
+    if (ctx.chat !== chat || messageIndex !== chat.length - 1 || chat[messageIndex] !== message
+        || !message || message.is_user || message.is_system) return false;
+    if (messageIndex === job.index && message.extra?.[REVISION]?.id === job.id) return true;
+    if (job.inplace) {
+        const targetSwipe = messageIndex === job.index && message.swipe_id === job.targetSwipe;
+        return ownsInplace(job) && ((job.awaitingNativeSwipe && targetSwipe)
+            || (job.nativeStarted && (targetSwipe || messageIndex > job.index)));
+    }
+    return messageIndex > job.index + 1 && ownsTail(job, ctx);
+}
+
+function usesPreparedKnotsRecall(chat, type) {
+    const job = running;
+    if (!job?.reuseKnotsRecall || !job.inplace || !job.generating || job.generationFinished
+        || !sameJob(job) || getContext().chat !== chat || !ownsInplace(job)) return false;
+    return type === undefined || (type === 'swipe' && job.awaitingNativeSwipe)
+        || (type === 'normal' && job.rewriteRequestType === 'normal' && job.nativeStarted);
+}
+
+async function notifySavedRewrite(ctx, job) {
+    if (!job.automatic || job.stopRequested || !sameJob(job)
+        || ctx.chat !== getContext().chat || job.index !== ctx.chat.length - 1) return;
+    const message = ctx.chat[job.index];
+    const revision = message?.extra?.[REVISION];
+    if (revision?.id !== job.id || message.swipe_id !== revision.rewrittenSwipe) return;
+    await ctx.eventSource.emit('auto-rewrite-studio:rewrite-saved', {
+        chat: ctx.chat, messageId: job.index, message, swipeId: message.swipe_id, revisionId: revision.id,
+    });
+    diagnostics.record('rewrite-handoff', { floor: job.index, page: message.swipe_id + 1 });
 }
 
 function stoppedReply(job) {
@@ -726,7 +1173,7 @@ function appendFeedback(ctx, text, job) {
         is_system: false,
         send_date: new Date().toISOString(),
         mes: ctx.substituteParams(getRegexedString(text, regex_placement.USER_INPUT)),
-        extra: { [TEMP]: { id: job.id, sourceIndex: job.index } },
+        extra: { [TEMP]: { id: job.id, sourceIndex: job.index, kind: 'studio-feedback' } },
     };
     if (!message.mes.trim()) throw new Error('修改意见被用户输入正则清空');
     remember(job);
@@ -742,7 +1189,7 @@ function appendFeedback(ctx, text, job) {
 }
 
 async function rewrite(attempt, automatic = true, notice = null, options = {}) {
-    if (running) { notice?.finish(false); return; }
+    if (running || starting) { notice?.finish(false); return; }
     const ctx = getContext();
     const cfg = settings();
     const quick = getQuickDraft(attempt.key);
@@ -761,12 +1208,44 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         ui?.openWorkbench?.('library');
         return;
     }
-    if (!matches(attempt, ctx) || !isIdle(ctx) || composerBusy()) { notice?.finish(false); return; }
+    const targetMatches = matches(attempt, ctx);
+    const blockedBy = targetMatches ? rewriteBlocker(ctx) : '';
+    if (!targetMatches || blockedBy || composerBusy()) {
+        diagnostics.record('rewrite-skipped', { floor: attempt.index,
+            reason: !targetMatches ? 'target-changed' : blockedBy ? describeStudioStatus(blockedBy) : 'composer' });
+        notice?.finish(false);
+        return;
+    }
+
+    if (attempt.message.tt_swipe_cold && typeof core.hydrateChatMessageSwipes === 'function') {
+        starting = attempt;
+        notifyRewriteActivity();
+        let loaded = false;
+        try {
+            loaded = await core.hydrateChatMessageSwipes(attempt.index);
+        } catch (error) {
+            diagnostics.record('swipe-load-failed', { floor: attempt.index, error: describeStudioError(error) });
+            console.error('[Auto Rewrite] Load swipe versions', error);
+            setStatus('无法加载当前楼层的滑动版本，已暂缓重写');
+        } finally {
+            starting = null;
+            notifyRewriteActivity();
+        }
+        if (!loaded || !installed || running || !matches(attempt)
+            || !isIdle() || composerBusy()) {
+            notice?.finish(false);
+            return;
+        }
+    }
 
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const isDual = cfg.pipelineMode === 'dual';
+    const turnUserIndex = findTurnUserInput(ctx.chat, attempt.index).index;
+    const turnUser = ctx.chat[turnUserIndex];
     const reuseRequested = isDual && Boolean(options?.reuseCritique);
+    const draftCleanupRequested = Boolean(cfg.removeDraftAfterAutoRewrite && automatic);
+    const sourceCycle = automatic && cycle && cycle.id === attempt.cycleId ? cycle : null;
     const job = {
         id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
         key: attempt.key,
@@ -779,6 +1258,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         savedOnlyCancel: false,
         generating: false,
         automatic,
+        draftCleanupRequested,
+        removeDraftAfterAutoRewrite: draftCleanupRequested && attempt.removableDraft === true,
         pipelineMode: isDual ? 'dual' : 'unified',
         stage: isDual && !reuseRequested ? 'critique' : 'rewrite',
         reusedCritique: reuseRequested,
@@ -787,17 +1268,33 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         criticModel: '',
         criticElapsedMs: 0,
         feedbackSummary: feedback,
+        turnUserIndex,
+        turnUserInput: !isDual && !turnUser?.extra?.[TEMP] && turnUser?.mes?.trim() ? turnUser.mes : '',
+        draftRequestStructure: attempt.removableDraft ? sourceCycle?.draftRequestStructure : null,
         extraPromptPlan: buildRewriterPromptPlan(cfg, isDual ? 'dual' : 'unified'),
         extraInjectionKeys: [],
         extraPromptArmed: false,
         notice: notice ?? beginNotice(),
         quickUsedText: quickText,
+        recordSaveStep(step, startedAt) {
+            diagnostics.record('rewrite-save-step', { floor: attempt.index, step, elapsedMs: Math.round(performance.now() - startedAt) });
+        },
+        recordSavePlan(reason) {
+            diagnostics.record('rewrite-save-plan', { floor: attempt.index, reason });
+        },
+        recordSaveChanges(changes) {
+            diagnostics.record('rewrite-save-changes', { floor: attempt.index, ...changes });
+        },
         timing: {
             startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now,
             rewriteStartedAt: now,
         },
     };
+    if (sourceCycle) sourceCycle.draftRequestStructure = null;
     running = job;
+    notifyRewriteActivity();
+    diagnostics.record('rewrite-started', { floor: job.index, sourcePage: attempt.swipeId + 1, automatic,
+        stage: job.stage, draftCleanupRequested, draftProven: attempt.removableDraft === true });
 
     try {
         let finalFeedbackToRewriter = feedback;
@@ -923,6 +1420,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
 
         // ===== Stage 2: Native Rewriter Execution =====
+        await waitForKnotsWriteWindow(job, () => matches(attempt));
+        if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
         setStatus(isDual ? '阶段 2/2 准备重写正文' : '正在准备重写');
         if (cfg.deferMvuExtraAnalysis) {
             const deferRes = prepareDeferredMvuForJob(ctx, job);
@@ -931,7 +1430,37 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         prepareMvu(job);
         const instruction = finalFeedbackToRewriter + (job.mvu?.active ? mvuFeedback : '');
-        if (canRewriteInplace()) {
+        const routeSelection = { ...settings() };
+        const independentApi = Boolean(routeSelection.rewriterApiPresetId);
+        // Active TT Agent runs use a frozen model connection instead of the transport hook.
+        const canUseNative = canRewriteInplace();
+        const ttAgent = canUseNative && await ttAgentRequiresTransportRewrite();
+        const nativeRewrite = canUseNative && !(independentApi && ttAgent);
+        job.preserveTtPreset = Boolean(nativeRewrite && !ttAgent && globalThis.__TAURITAVERN__
+            && typeof chatCompletion.CHAT_MESSAGE_ID === 'symbol'
+            && promptManagerTypes.INJECTION_POSITION?.ATTACH_EXISTING != null
+            && typeof chatCompletion.promptManager?.getPromptCollection === 'function');
+        if (job.preserveTtPreset) {
+            if (turnUserIndex < 0 || turnUser?.extra?.[TEMP]) throw new Error('找不到触发本轮回复的玩家消息，无法附入重写任务');
+            job.turnUserInput = turnUser.mes;
+        }
+        if (globalThis.__TAURITAVERN__) {
+            const bridge = globalThis.qqj_v3_public_bridge_v1;
+            job.reuseKnotsRecall = typeof bridge?.readStudioRewriteRecall === 'function';
+            try {
+                job.knotsRecall = await waitForKnotsWriteWindow(job, () => matches(attempt), '', () =>
+                    bridge?.readStudioRewriteRecall?.({ chat: ctx.chat, messageId: job.index, message: job.source }));
+                const recall = Boolean(job.knotsRecall?.recallText);
+                const prequel = Boolean(job.knotsRecall?.prequelText);
+                const result = !job.reuseKnotsRecall ? 'bridge-unavailable' : recall || prequel ? 'reused' : 'unavailable';
+                diagnostics.record('rewrite-recall', { floor: job.index, result, recall, prequel });
+            } catch (error) {
+                diagnostics.record('rewrite-recall', { floor: job.index, result: 'failed', error: describeStudioError(error) });
+            }
+        }
+        await waitForKnotsWriteWindow(job, () => matches(attempt));
+        if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
+        if (nativeRewrite) {
             await prepareInplace(job, instruction);
         } else {
             const { message, index } = appendFeedback(ctx, instruction, job);
@@ -956,7 +1485,13 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
         }
 
-        job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
+        const ownsStagedReply = () => job.inplace
+            ? ownsInplace(job, { expectedSwipe: job.attempt.swipeId, checkDraft: true })
+            : ownsTail(job);
+        await waitForKnotsWriteWindow(job, ownsStagedReply);
+        if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
+        job.route = routing.acquire(routeSelection, data => sameJob(job) && job.generating
+            && (independentApi ? Boolean(job.rewriteRequestType) && data?.type === job.rewriteRequestType : !mvuBusy()));
         job.presetRoute = presetRouting.acquire({ ...settings() });
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
         const liveCtx = getContext();
@@ -975,17 +1510,22 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             if (job.inplace) last = await generateInplace(job);
             else { await getContext().generate('normal', { automatic_trigger: true }); last = getContext().chat.at(-1); }
         } catch (error) {
+            if (job.ttRewriteError) throw new Error(job.ttRewriteError, { cause: error });
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {
             job.generationFinished = true;
             clearRewriterExtraPrompts(getContext(), job);
+            job.restoreTtPromptCollection?.();
             // Release connection route before presetRoute triggers saveSettingsDebounced()
             // so MVU waiting periods never persist temporary rewrite connection settings.
             job.route?.release();
             job.presetRoute?.release();
+            if (job.replyReceivedAt != null) job.recordSaveStep('host-generation-tail', job.replyReceivedAt);
         }
+        if (job.ttRewriteError) throw new Error(job.ttRewriteError);
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
+        job.route?.assertApplied?.();
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') {
             throw new Error('未收到可用的重写正文');
         }
@@ -994,31 +1534,39 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (job.inplace) {
             const liveChat = getContext().chat;
             job.resultIndex = liveChat.indexOf(liveResult);
-            if (liveResult === job.source) {
-                job.expectedResultSwipe = job.source.swipe_id ?? job.targetSwipe;
-                job.expectedResultSwipeCount = Array.isArray(job.source.swipes) ? job.source.swipes.length : 1;
-            }
+            job.expectedResultSwipe = job.source.swipe_id ?? job.targetSwipe;
+            job.expectedResultSwipeCount = Array.isArray(job.source.swipes) ? job.source.swipes.length : 1;
             commitTarget = structuredClone(liveResult);
             if (job.mvu) {
                 if (!Array.isArray(liveResult.variables)) liveResult.variables = [];
                 commitTarget.variables = liveResult.variables;
             }
         }
-        if (!job.stopRequested) setStatus(job.mvu?.active ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
-        await finishMvu(job, commitTarget, () => sameJob(job) && (job.inplace
+        const ownsResult = () => job.inplace
             ? ownsInplace(job, {
                 expectedSwipe: job.expectedResultSwipe ?? null,
                 expectedSwipeCount: job.expectedResultSwipeCount ?? null,
-            })
-            : job.stopRequested ? ownsTail(job) : getContext().chat.at(-1) === last));
-        if (job.inplace && job.mvu && Array.isArray(liveResult.variables) && liveResult.variables !== commitTarget.variables) {
-            commitTarget.variables = liveResult.variables;
-        }
-        job.timing.finishedAt ??= Date.now();
-        if (job.inplace) await commitInplace(job, commitTarget);
-        else await collapse(job, last);
+            }) && (job.resultIndex < 0 || (getContext().chat[job.resultIndex] === liveResult
+                && liveResult.mes === commitTarget.mes))
+            : ownsStagedReply() && (job.stopRequested || getContext().chat.at(-1) === last);
+        await waitForKnotsWriteWindow(job, ownsResult, '重写稿已收到 · ');
+        if (!job.stopRequested) setStatus(job.mvu?.active ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
+        await finishMvu(job, commitTarget, () => sameJob(job) && ownsResult());
+        if (job.inplace) await waitForPendingTtSave(job);
+        await waitForKnotsWriteWindow(job, ownsResult, '重写稿已收到 · ', () => {
+            if (!job.stopRequested) setStatus('正在保存重写稿');
+            if (job.inplace && job.mvu && Array.isArray(liveResult.variables) && liveResult.variables !== commitTarget.variables) {
+                commitTarget.variables = liveResult.variables;
+            }
+            job.timing.finishedAt ??= Date.now();
+            return job.inplace ? commitInplace(job, commitTarget) : collapse(job, last);
+        });
         job.completed = true;
-        if (isDual && job.critiqueSaved) {
+        void notifySavedRewrite(ctx, job).catch(error => {
+            diagnostics.record('rewrite-handoff-failed', { floor: job.index, error: describeStudioError(error) });
+            console.warn('[Auto Rewrite] Saved rewrite notification', error);
+        });
+        if (isDual && job.critiqueSaved && !job.draftRemoved) {
             markCritiqueStage2Result({
                 chatKey: job.key,
                 floorIndex: job.index,
@@ -1037,6 +1585,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         setStatus(job.stopRequested
             ? '已停止，当前重写稿已保留，原稿仍在上一版'
+            : job.draftRemoved ? '重写已完成，已删除本轮初稿'
+            : job.draftRemovalFailed ? '重写已保存，初稿删除未保存，已保留初稿'
             : (isDual
                 ? (job.reusedCritique ? '已复用保存的审稿意见完成重写，可在工作台查看字级对比' : '双模型审校重写已完成，可在工作台查看字级对比')
                 : '重写已完成，原稿已保存为上一版'));
@@ -1081,6 +1631,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
             }, job.mvuDeferred ? 450 : 200);
         }
     } catch (error) {
+        diagnostics.record('rewrite-failed', { floor: job.index, stage: job.stage,
+            status: diagnosticStatus, error: describeStudioError(error) });
         job.timing.finishedAt ??= Date.now();
         if (isDual && job.critiqueSaved && !job.savedOnlyCancel && !job.completed) {
             markCritiqueStage2Result({
@@ -1109,7 +1661,9 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
                     globalThis.toastr?.success('审稿意见已暂存！切好模型或随时点击「复用审稿重写」即可直接执行阶段 2。', '墨韵审校');
                 } else {
                     const savedHint = isDual && job.critiqueSaved ? '（审稿意见已保存，点「复用审稿重试」免重跑第一轮）' : '';
-                    setStatus(restored
+                    setStatus(job.preserveExternalSwipe
+                        ? '重写已取消，已保留当前编辑或版本'
+                        : restored
                         ? (job.cancelled
                             ? (isDual && job.critiqueSaved ? '重写已取消，原稿与审稿意见均已保留' : '重写已取消，原稿已恢复')
                             : `重写未完成，原稿已保留${savedHint}`)
@@ -1123,6 +1677,17 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         if (!job.cancelled) console.error('[Auto Rewrite]', error);
     } finally {
+        if (chatKey() === job.key) {
+            const requestStructure = job.preserveTtPreset && (job.requestStructure ?? {
+                ...compareTtRequestStructure(job.draftRequestStructure, null),
+                skipCotInstruction: 'unverified',
+            });
+            diagnostics.record('rewrite-ended', { floor: job.index,
+                result: job.completed ? 'saved' : job.cancelled ? 'cancelled' : 'incomplete',
+                stopped: Boolean(job.stopRequested), cleanup: job.draftCleanupResult ?? null,
+                ...(requestStructure && { sourcePage: job.attempt.swipeId + 1, requestStructure }),
+            });
+        }
         job.criticAbort?.abort();
         if (job.cancelled) ui?.cancelActiveDialog?.();
         clearInplacePrompts(job);
@@ -1132,6 +1697,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
         showStaging();
         if (running === job) running = null;
+        notifyRewriteActivity();
         ui?.sync();
         ui?.refresh();
         if (installed && chatKey() !== job.key) {
@@ -1199,9 +1765,38 @@ export function enable() {
     const tookOverLegacy = suppressLegacyAutoRewrite(false);
     installed = true;
     scheduler = createBackgroundScheduler(drainQueue);
-    globalThis[STUDIO_RUNTIME] = { disable };
+    globalThis[STUDIO_RUNTIME] = {
+        disable, willAutoRewriteDraft, isRewriteOutputPending, hasRewriteWork, usesPreparedKnotsRecall,
+        defersAutomaticCharacterAnalysis, recordKnotsTiming,
+    };
+    globalThis.autoRewriteStudioCaptureTtPrompt = captureTtRewritePrompt;
     const ctx = getContext();
     const { eventTypes: events } = ctx;
+    if (globalThis.__TAURITAVERN__) {
+        for (const [eventName, operation] of [
+            [events.MESSAGE_SENT, 'message-sent'],
+            [events.MESSAGE_RECEIVED, 'message-received'],
+            [events.CHARACTER_MESSAGE_RENDERED, 'character-message-rendered'],
+            [events.ITEMIZED_PROMPTS_SAVED, 'itemized-prompts-saved'],
+            [events.CHAT_COMPLETION_PROMPT_READY, 'chat-completion-prompt-ready'],
+            [events.GENERATE_AFTER_COMBINE_PROMPTS, 'combined-prompts'],
+            [events.GENERATE_AFTER_DATA, 'prepared-generation-data'],
+            [events.CHAT_COMPLETION_SETTINGS_READY, 'chat-completion-settings-ready'],
+        ]) {
+            subscribe(eventName, (floor, type) => {
+                ttSaveQueue.sample();
+                diagnostics.record('tt-host-event', readTimingFields({
+                    operation, floor, generationType: typeof type === 'string' ? describeStudioGeneration(type) : undefined,
+                }));
+            });
+        }
+        subscribe(events.GENERATION_AFTER_COMMANDS, (type, _options, dryRun) => {
+            if (!dryRun) diagnostics.record('tt-host-event', {
+                operation: 'generation-after-commands', generationType: describeStudioGeneration(type),
+            });
+        });
+        subscribe(events.CHAT_COMPLETION_SETTINGS_READY, observeTtRequestStructure);
+    }
     if (tookOverLegacy) {
         setTimeout(() => {
             globalThis.toastr?.warning(
@@ -1220,6 +1815,8 @@ export function enable() {
         getStoryOracleStatus: () => inspectStoryOracleStatus(getContext()),
         getMultiVersionFloors,
         getRevisionHistory,
+        readDiagnostics,
+        onDiagnosticError: (event, error) => diagnostics.record(event, { error: describeStudioError(error) }),
         savePromptSnapshot,
         restorePromptSnapshot,
         onVersions: openVersions,
@@ -1234,10 +1831,10 @@ export function enable() {
         onRoute: value => { Object.assign(settings(), value); saveSettings(); },
         getPresetRouting: () => presetRouting.describe(settings()),
         onPresetRoute: value => { Object.assign(settings(), value); saveSettings(); },
-        onRefreshModels: signal => routing.refreshModels({ ...settings() }, signal),
+        onRefreshModels: signal => diagnoseOperation('rewriter-models', () => routing.refreshModels({ ...settings() }, signal)),
         onMainProfile: id => { routing.setMainProfile(id); ui?.sync(); ui?.refresh(); },
         onMainModel: model => { routing.setMainModel(model); ui?.sync(); ui?.refresh(); },
-        onRefreshMainModels: signal => routing.refreshModels({ profileId: '', model: '' }, signal),
+        onRefreshMainModels: signal => diagnoseOperation('host-models', () => routing.refreshModels({ profileId: '', model: '' }, signal)),
         onMutation: () => markStaging(running),
         onAuto: value => {
             settings().auto = value;
@@ -1319,8 +1916,9 @@ export function enable() {
     });
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
         if (dryRun) return;
+        observeTtGeneration(type);
         storyOracleBridge?.ensureOrder(getContext());
-        if (mvuBusy()) {
+        if (running && mvuBusy()) {
             if (running?.inplace) clearInplacePrompts(running);
             clearRewriterExtraPrompts(getContext(), running);
             return;
@@ -1348,6 +1946,9 @@ export function enable() {
                 if (rootSwipe || toolContinuation) {
                     running.replyReceived = false;
                     running.nativeStarted = true;
+                    running.rewriteRequestType = type;
+                    running.validateTtRewritePrompt = false;
+                    running.ttRequestReady = false;
                     updateInplacePrompts(running, type);
                     const curCtx = getContext();
                     applyRewriterExtensionPrompts(curCtx, running, type, {
@@ -1372,6 +1973,7 @@ export function enable() {
                 clearRewriterExtraPrompts(getContext(), running, { keepArmed: true });
                 return;
             } else if (!running.inplace && running.generating && options?.automatic_trigger) {
+                running.rewriteRequestType = type || 'normal';
                 const curCtx = getContext();
                 applyRewriterExtensionPrompts(curCtx, running, type || 'normal', {
                     fallbackTailToInChat: curCtx.mainApi !== 'openai',
@@ -1393,13 +1995,41 @@ export function enable() {
             }
             return;
         }
+        // Background extensions can start a quiet request while the original
+        // reply is still being finalized. That isn't a new visible reply.
+        if (type === 'quiet') return;
         clearPending();
+        const ctx = getContext();
+        const startTail = ctx.chat.at(-1);
+        // TT selects the next index before it puts the new swipe in the array.
+        const newSwipeId = type === 'swipe' && Array.isArray(startTail?.swipes) && startTail.swipe_id === startTail.swipes.length
+            ? startTail.swipe_id
+            : null;
         cycle = {
             id: ++sequence,
-            key: chatKey(),
+            startedAt: Date.now(),
+            key: chatKey(ctx),
+            startLength: ctx.chat.length,
+            startTail,
+            newSwipeId,
+            type,
+            firstReply: type == null || type === '' || type === 'normal',
             attempted: false,
-            eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()),
+            eligible: [undefined, null, '', 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(ctx),
         };
+        diagnostics.record('host-generation', { type: describeStudioGeneration(type),
+            eligible: cycle.eligible, auto: Boolean(settings().auto) });
+        if (globalThis.__TAURITAVERN__ && typeof core.waitForGenerationIdle === 'function'
+            && cycle.firstReply && cycle.eligible && hasAutomaticRewriteInput(settings(), cycle.key)) {
+            const generation = cycle;
+            setNormalRewriteCseHold(generation);
+            // TT can signal GENERATION_ENDED before rendering the draft. Release here only if it never queued.
+            void core.waitForGenerationIdle().then(() => {
+                if (normalRewriteCseHold === generation && !generation.attempted && pending?.cycleId !== generation.id) {
+                    setNormalRewriteCseHold(null);
+                }
+            });
+        }
         ui?.refresh();
     });
     subscribe(events.MESSAGE_RECEIVED, (id, type) => {
@@ -1407,45 +2037,58 @@ export function enable() {
             && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
             && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
             running.replyReceived = true;
+            running.replyReceivedAt ??= performance.now();
             setStatus(mvuBusy() ? '正文已收到，正在解析 MVU 变量' : '正文已收到，正在完成酒馆收尾');
         }
         markStaging(running);
         ui?.refresh();
-        if (running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
-        const currentCtx = getContext();
-        const stream = currentCtx.streamingProcessor;
-        if (stream?.isStopped || stream?.abortController?.signal.aborted) return;
-        const message = currentCtx.chat.at(-1);
-        const text = message?.mes;
-        if (chatKey(currentCtx) !== cycle.key || Number(id) !== currentCtx.chat.length - 1 || !message
-            || message.is_user || message.is_system || !text?.trim() || text.trim() === '...') return;
-        pending = { cycleId: cycle.id, key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 };
-        cycle.notice ??= beginNotice();
-        queue();
     });
+    subscribe(events.CHARACTER_MESSAGE_RENDERED || events.MESSAGE_RECEIVED, captureAutomaticReply);
     subscribe(events.GENERATION_ENDED, () => {
+        if (globalThis.__TAURITAVERN__ && observedTtGeneration) {
+            diagnostics.record('tt-host-event', { operation: 'generation-ended-signal', ...observedTtGeneration });
+            if (typeof core.waitForGenerationIdle !== 'function') observedTtGeneration = null;
+            ttSaveQueue.sample();
+        }
         storyOracleBridge?.restore?.();
         if (!running) mvuReadyAt = Date.now() + 3100;
         ui?.refresh();
         queue();
     });
     subscribe('generation-notifications:finished', queue);
+    const cancelEditedRewrite = job => {
+        if (job.inplace) job.preserveExternalSwipe = true;
+        job.cancelled = true;
+        job.criticAbort?.abort();
+        ui?.cancelActiveDialog?.();
+        if (job.inplace) clearInplacePrompts(job);
+        clearRewriterExtraPrompts(getContext(), job);
+        job.route?.release();
+        job.presetRoute?.release();
+        job.timing.finishedAt ??= Date.now();
+    };
     subscribe(events.MESSAGE_EDITED, id => {
         const numId = Number(id);
         if (pending && numId === pending.index) {
             clearPending();
+            cycle = null;
             setStatus('回复已编辑，已取消本次自动重写');
         }
         if (running && !running.settled && numId === running.index) {
-            running.cancelled = true;
-            running.criticAbort?.abort();
-            ui?.cancelActiveDialog?.();
-            if (running.inplace) clearInplacePrompts(running);
-            clearRewriterExtraPrompts(getContext(), running);
-            running.route?.release();
-            running.presetRoute?.release();
-            running.timing.finishedAt ??= Date.now();
+            cancelEditedRewrite(running);
             setStatus('目标回复已编辑，已安全取消本次重写');
+        }
+    });
+    subscribe(events.MESSAGE_SWIPE_DELETED, data => {
+        const id = Number(data?.messageId);
+        if (pending && id === pending.index) {
+            clearPending();
+            cycle = null;
+            setStatus('回复版本已变化，已取消本次自动重写');
+        }
+        if (running?.inplace && !running.settled && id === running.index) {
+            cancelEditedRewrite(running);
+            setStatus('目标回复的版本已删除，已取消重写');
         }
     });
     subscribe(events.MESSAGE_SWIPED, async id => {
@@ -1461,14 +2104,7 @@ export function enable() {
                     && curSwipe !== running.expectedResultSwipe;
                 const deviatedBeforeGen = !running.generating && curSwipe !== running.attempt?.swipeId;
                 if (deviatedAfterGen || deviatedBeforeGen || !allowedSwipes.has(curSwipe)) {
-                    running.cancelled = true;
-                    running.criticAbort?.abort();
-                    ui?.cancelActiveDialog?.();
-                    if (running.inplace) clearInplacePrompts(running);
-                    clearRewriterExtraPrompts(currentCtx, running);
-                    running.route?.release();
-                    running.presetRoute?.release();
-                    running.timing.finishedAt ??= Date.now();
+                    cancelEditedRewrite(running);
                     setStatus('目标楼层版本已切换，已安全取消本次重写');
                 }
             }
@@ -1476,6 +2112,21 @@ export function enable() {
         }
         if (numId !== currentCtx.chat.length - 1) return;
         if (syncMvuChat(currentCtx.chat[numId])) await currentCtx.saveChat();
+    });
+    subscribe(events.STREAM_TOKEN_RECEIVED, allowDeferredCseDuringRewrite);
+    subscribe(events.GENERATE_AFTER_DATA, (data, dryRun) => {
+        const job = running;
+        if (dryRun || !job?.validateTtRewritePrompt || !sameJob(job)) return;
+        job.validateTtRewritePrompt = false;
+        const delivered = Array.isArray(data?.prompt) && data.prompt.some(message => message.role === 'user'
+            && (Array.isArray(message.content) ? message.content.some(part => part?.text?.includes(TT_REWRITE_TASK_END))
+                : message.content?.includes(TT_REWRITE_TASK_END)));
+        if (delivered) {
+            job.ttRequestReady = true;
+            return;
+        }
+        job.ttRewriteError = 'TT 请求未能容纳本轮重写任务，已保留原稿';
+        core.stopGeneration();
     });
     subscribe(events.CHAT_COMPLETION_PROMPT_READY, eventData => {
         if (!eventData || eventData.dryRun || eventData.type === 'quiet' || !Array.isArray(eventData.chat)) return;
@@ -1487,8 +2138,14 @@ export function enable() {
         });
     });
     subscribe(events.GENERATION_STOPPED, generationId => {
+        if (globalThis.__TAURITAVERN__ && observedTtGeneration) {
+            diagnostics.record('tt-host-event', { operation: 'generation-stopped', ...observedTtGeneration });
+            if (typeof core.waitForGenerationIdle !== 'function') observedTtGeneration = null;
+            ttSaveQueue.sample();
+        }
         if (typeof generationId === 'string' && generationId) return;
         storyOracleBridge?.restore?.();
+        if (running?.ttRewriteError) return;
         clearPending();
         cycle = null;
         const job = running;
@@ -1533,6 +2190,10 @@ export function enable() {
         events.CONNECTION_PROFILE_LOADED,
     ]) {
         subscribe(type, () => {
+            if (type === events.CHAT_CHANGED) {
+                stopTtObservation();
+                diagnostics.reset();
+            }
             storyOracleBridge?.restore?.();
             clearPending();
             cycle = null;
@@ -1587,6 +2248,11 @@ function resumeBackgroundWork() {
 
 export function disable() {
     installed = false;
+    if (globalThis.autoRewriteStudioCaptureTtPrompt === captureTtRewritePrompt) delete globalThis.autoRewriteStudioCaptureTtPrompt;
+    normalRewriteCseHold = null;
+    lastRecordedKnotsBlocker = null;
+    notifyRewriteActivity();
+    stopTtObservation();
     streamGuard.reset();
     clearPending();
     cycle = null;
@@ -1598,6 +2264,7 @@ export function disable() {
     const job = running;
     if (job) {
         job.cancelled = true;
+        job.restoreTtPromptCollection?.();
         job.criticAbort?.abort();
         ui?.cancelActiveDialog?.();
         clearInplacePrompts(job);

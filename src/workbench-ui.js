@@ -47,6 +47,7 @@ import {
 } from './rewriter-prompt.js';
 
 const VERSION = CURRENT_VERSION;
+const API_PRESET_FIELDS = ['name', 'url', 'key', 'model'];
 const HOST_ID = 'starw-workbench-host';
 const TOPBAR_BTN_ID = 'starw-topbar-button';
 const MENU_ITEM_ID = 'starw-menu-item';
@@ -95,6 +96,10 @@ function makeSwitchRow(id, title, sub = '') {
       </label>`;
 }
 
+const draftRemovalSwitches = ['rw_easy_remove_auto_draft', 'rw_remove_auto_draft'];
+const makeDraftRemovalSwitch = id => makeSwitchRow(id, '自动重写成功后删除本轮初稿',
+    '重写稿保存后，只删除本轮新生成的初稿滑动页，保留原有版本。');
+
 function guardEditableArrowKeys(root) {
     const isEditable = el => el instanceof HTMLInputElement
         || el instanceof HTMLTextAreaElement
@@ -134,6 +139,7 @@ function renderWorkbenchMarkup() {
               <div class="rw-brand-line">
                 <span class="rw-brand-title">墨韵审校 · 正文重写工作台</span>
                 <button type="button" class="rw-update-chip" id="rw_update_btn" title="点击检查并一键更新插件">v${VERSION} ↻</button>
+                <button type="button" class="rw-update-chip" id="rw_diagnostics_btn" aria-controls="rw_diagnostics_panel" aria-expanded="false">诊断</button>
               </div>
               <div class="rw-brand-sub" id="rw_stage_sub">${TAB_META.overview.sub}</div>
             </div>
@@ -169,6 +175,16 @@ function renderWorkbenchMarkup() {
       </header>
 
       <main class="rw-body">
+          <section class="rw-card" id="rw_diagnostics_panel" hidden aria-labelledby="rw_diagnostics_title">
+            <div class="rw-card-head">
+              <div class="rw-card-title" id="rw_diagnostics_title">状态诊断</div>
+              <div class="rw-row">
+                <button type="button" class="rw-btn rw-btn-sm" id="rw_diagnostics_refresh">刷新状态</button>
+                <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_diagnostics_copy" disabled>复制状态诊断</button>
+              </div>
+            </div>
+            <p class="rw-card-desc" id="rw_diagnostics_status" role="status"></p>
+          </section>
           <!-- TAB 1: 概览 -->
           <section class="rw-page is-active" data-page="overview">
             <!-- 奶人模式极简主页 -->
@@ -229,6 +245,7 @@ function renderWorkbenchMarkup() {
                     <span class="rw-easy-step-title"><span class="rw-easy-num">3</span>常用快捷开关</span>
                   </div>
                   ${makeSwitchRow('rw_easy_auto_toggle', '每次生成新回复后自动重写', '打开后无需手动点按钮，每轮回复落楼自动重修一版')}
+                  ${makeDraftRemovalSwitch(draftRemovalSwitches[0])}
                   ${makeSwitchRow('rw_easy_skip_cot_toggle', '重写时跳过原预设思维链 / 草稿本（防重复输出）', '只对重写阶段生效，不影响首轮正常对话；避免重写再吐一遍 <thinking>')}
                   <div id="rw_easy_so_wrap" style="display:none;">
                     ${makeSwitchRow('rw_easy_so_toggle', '故事神谕：跳过初稿，仅在重写（二版）出稿时自动诊断', '保持故事神谕勾选「每条新回复自动诊断」即可，出初稿自动静默跳过、不用手动取消，二版落地再诊断一次')}
@@ -270,6 +287,7 @@ function renderWorkbenchMarkup() {
                 <button type="button" class="rw-btn" id="rw_ov_goto_lab_btn">打开提示词工坊</button>
               </div>
               <div class="rw-card-desc" id="rw_ov_status_line">状态：等待下一次生成</div>
+              ${makeDraftRemovalSwitch(draftRemovalSwitches[1])}
               <div class="rw-row" id="rw_ov_compat_pills"></div>
             </div>
 
@@ -305,6 +323,13 @@ function renderWorkbenchMarkup() {
               <div class="rw-row" id="rw_ov_active_pills"></div>
               <pre class="rw-pre" id="rw_ov_feedback_preview"></pre>
             </div>
+            <details class="rw-details">
+              <summary><span>版本更新说明</span></summary>
+              <div class="rw-details-body">
+                <p><strong>5.2.1-tt.12</strong> TT 原生重写的消息角色顺序发生变化时，「状态诊断」会标出首个不同的位置、首稿与重写在该位置的角色，以及两次请求各自的消息数。新增字段只记录结构。</p>
+                <p><strong>5.2.1-tt.11</strong> TT 单聊原生重写的「状态诊断」新增本轮结构核对。它对照首稿和重写的预设条目、消息角色顺序及末尾预填，并检查「跳过思维链」指令是否进入重写请求。诊断只输出核对结果。</p>
+              </div>
+            </details>
           </section>
 
           <!-- TAB 2: 流水线与模型 -->
@@ -473,11 +498,37 @@ function renderWorkbenchMarkup() {
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">阶段 2 · 重写执行模型（Rewriter）</div>
-                  <div class="rw-card-desc">用于实际生成重写后正文（一体化模式也使用此路由）。留空则沿用首轮对话连接与模型。</div>
+                  <div class="rw-card-desc">一体化和双模型模式的正文重写均使用此处选定的 API。插件预设支持 OpenAI 兼容接口。</div>
                 </div>
                 <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_refresh_btn">刷新可用模型</button>
               </div>
-              <div class="rw-grid-2">
+              <div class="rw-field">
+                <label for="rw_rewriter_api_preset">重写 API 预设</label>
+                <div class="rw-row">
+                  <select id="rw_rewriter_api_preset" class="rw-select"></select>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_api_add">新建预设</button>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_api_remove">删除预设</button>
+                </div>
+              </div>
+              <div class="rw-grid-2" id="rw_rewriter_api_fields" role="form" aria-label="重写 API 预设" style="display:none">
+                <div class="rw-field">
+                  <label for="rw_rewriter_api_name">预设名称</label>
+                  <input type="text" id="rw_rewriter_api_name" class="rw-input" />
+                </div>
+                <div class="rw-field">
+                  <label for="rw_rewriter_api_url">API Base URL</label>
+                  <input type="url" id="rw_rewriter_api_url" class="rw-input rw-mono" placeholder="https://example.com/v1" />
+                </div>
+                <div class="rw-field">
+                  <label for="rw_rewriter_api_key">API Key（免密接口可留空）</label>
+                  <input type="password" id="rw_rewriter_api_key" class="rw-input rw-mono" autocomplete="off" />
+                </div>
+                <div class="rw-field">
+                  <label for="rw_rewriter_api_model">重写模型</label>
+                  <input type="text" id="rw_rewriter_api_model" name="model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="填写或选择模型 ID" />
+                </div>
+              </div>
+              <div class="rw-grid-2" id="rw_rewriter_connection_fields">
                 <div class="rw-field">
                   <label for="rw_rewriter_profile">重写专用连接配置（聊天补全）</label>
                   <select id="rw_rewriter_profile" class="rw-select"></select>
@@ -485,9 +536,9 @@ function renderWorkbenchMarkup() {
                 <div class="rw-field">
                   <label for="rw_rewriter_model">重写专用模型型号（留空沿用配置默认）</label>
                   <input type="text" id="rw_rewriter_model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="留空表示使用所选配置的默认模型" />
-                  <datalist id="rw_rewriter_model_list"></datalist>
                 </div>
               </div>
+              <datalist id="rw_rewriter_model_list"></datalist>
               <div class="rw-field">
                 <label for="rw_rewriter_preset">重写专用「对话补全预设」（留空沿用正文当前预设）</label>
                 <select id="rw_rewriter_preset" class="rw-select"></select>
@@ -522,7 +573,7 @@ function renderWorkbenchMarkup() {
             </div>
 
             <div class="rw-easy-banner rw-easy-only">
-              <span>API 配置完直接就能开写啦！留空「重写专用连接配置」会默认沿用你当前主对话的模型。</span>
+              <span>使用酒馆连接配置时，重写专用连接和型号均留空即可沿用主对话。</span>
               <div class="rw-row">
                 <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_easy_back_home_btn">返回极简主页 →</button>
               </div>
@@ -964,6 +1015,8 @@ export function createWorkbenchUI({
     getStoryOracleStatus,
     getMultiVersionFloors,
     getRevisionHistory,
+    readDiagnostics,
+    onDiagnosticError,
     savePromptSnapshot,
     restorePromptSnapshot,
     onVersions,
@@ -989,6 +1042,8 @@ export function createWorkbenchUI({
     let shadowRoot = null;
     let isOpen = false;
     let activeTab = 'overview';
+    let diagnosticRead = 0;
+    let diagnosticText = '';
     let disposed = false;
     let pressedOnOverlay = false;
     let activeDialogCancel = null;
@@ -1159,6 +1214,7 @@ export function createWorkbenchUI({
             diffState.targetSwipe = opts.targetSwipe ?? null;
         }
         isOpen = true;
+        shadowRoot.host.setAttribute('data-workbench-open', '');
         syncVisualViewportVars();
         const overlay = q('rw_overlay');
         if (overlay) {
@@ -1172,6 +1228,8 @@ export function createWorkbenchUI({
 
     function closeWorkbench() {
         isOpen = false;
+        shadowRoot?.host.removeAttribute('data-workbench-open');
+        setDiagnosticsOpen(false);
         syncVisualViewportVars();
         const overlay = q('rw_overlay');
         if (overlay) {
@@ -1681,6 +1739,22 @@ export function createWorkbenchUI({
 
         // Rewriter routing
         const route = getRouting();
+        const apiPreset = cfg.rewriterApiPresets.find(item => item.id === cfg.rewriterApiPresetId);
+        const apiSelect = q('rw_rewriter_api_preset');
+        if (apiSelect) {
+            const options = ['<option value="">使用下方酒馆连接配置</option>'];
+            for (const item of cfg.rewriterApiPresets) {
+                options.push(`<option value="${escapeHtml(item.id)}">${escapeHtml(item.name?.trim() || '插件 API 预设')}</option>`);
+            }
+            if (cfg.rewriterApiPresetId && !apiPreset) {
+                options.push(`<option value="${escapeHtml(cfg.rewriterApiPresetId)}">预设已删除，请重新选择</option>`);
+            }
+            setSelectOptionsIfChanged(apiSelect, options.join(''), cfg.rewriterApiPresetId);
+            q('rw_rewriter_api_fields').style.display = apiPreset ? '' : 'none';
+            q('rw_rewriter_connection_fields').style.display = cfg.rewriterApiPresetId ? 'none' : '';
+            q('rw_rewriter_api_remove').disabled = !apiPreset;
+        }
+        for (const field of API_PRESET_FIELDS) setVal(`rw_rewriter_api_${field}`, apiPreset?.[field] || '');
         const rwProf = q('rw_rewriter_profile');
         if (rwProf) {
             const profHtml = `<option value="">沿用当前主对话 API</option>`
@@ -1992,6 +2066,7 @@ export function createWorkbenchUI({
             if (applyBtn && res.nextAdvice) applyBtn.style.display = '';
             if (labBtn) labBtn.style.display = '';
         } catch (err) {
+            onDiagnosticError?.('analysis-failed', err);
             if (outEl) outEl.innerHTML = `<div class="rw-empty" style="color:var(--rw-danger);">AI 对比失败：${escapeHtml(err.message)}</div>`;
             globalThis.toastr?.error(`AI 对比失败：${err.message}`);
         } finally {
@@ -2171,6 +2246,7 @@ export function createWorkbenchUI({
             }
             globalThis.toastr?.success(`提示词优化草案已生成 (${formatDuration(res.elapsedMs)})`);
         } catch (err) {
+            onDiagnosticError?.('prompt-optimization-failed', err);
             globalThis.toastr?.error(`提示词优化失败：${err.message}`);
         } finally {
             labState.abort = null;
@@ -2445,6 +2521,43 @@ export function createWorkbenchUI({
     }
 
     // ========== BIND ALL WORKBENCH EVENTS ==========
+    function setDiagnosticsOpen(open) {
+        const panel = q('rw_diagnostics_panel');
+        if (!panel) return;
+        panel.hidden = !open;
+        q('rw_diagnostics_btn')?.setAttribute('aria-expanded', String(open));
+        if (open) {
+            panel.scrollIntoView?.({ block: 'nearest' });
+            void refreshDiagnostics();
+        } else {
+            diagnosticRead++;
+            diagnosticText = '';
+        }
+    }
+
+    async function refreshDiagnostics() {
+        const currentRead = ++diagnosticRead;
+        const copy = q('rw_diagnostics_copy');
+        const label = q('rw_diagnostics_status');
+        if (!copy || !label) return;
+        diagnosticText = '';
+        copy.disabled = true;
+        label.textContent = '正在读取状态…';
+        try {
+            const data = await readDiagnostics(activeTab === 'diff' ? diffState.floorIndex : null);
+            if (currentRead !== diagnosticRead) return;
+            diagnosticText = JSON.stringify(data, null, 2);
+            copy.disabled = false;
+            label.textContent = data.floor
+                ? '已读取现场状态和第 ' + data.floor.floor + ' 楼的版本。'
+                : '已读取现场状态。';
+        } catch (error) {
+            if (currentRead !== diagnosticRead) return;
+            onDiagnosticError?.('diagnostic-failed', error);
+            label.textContent = '读取状态失败，请刷新诊断后重试。';
+        }
+    }
+
     function bindWorkbenchEvents() {
         const on = (id, evt, fn) => q(id)?.addEventListener(evt, fn);
 
@@ -2563,6 +2676,22 @@ export function createWorkbenchUI({
             getSettings().ui.autoCheckUpdate = e.target.checked;
             saveSettings();
         });
+        on('rw_diagnostics_btn', 'click', () => setDiagnosticsOpen(Boolean(q('rw_diagnostics_panel')?.hidden)));
+        on('rw_diagnostics_refresh', 'click', () => void refreshDiagnostics());
+        on('rw_diagnostics_copy', 'click', async () => {
+            if (!diagnosticText) return;
+            const currentRead = diagnosticRead;
+            const label = q('rw_diagnostics_status');
+            try {
+                await navigator.clipboard.writeText(diagnosticText);
+            } catch {
+                if (currentRead === diagnosticRead) label.textContent = '复制失败，请允许剪贴板访问后重试。';
+                return;
+            }
+            if (currentRead !== diagnosticRead || disposed) return;
+            label.textContent = '已复制状态诊断。';
+            globalThis.toastr?.success?.('已复制');
+        });
         on('rw_update_btn', 'click', () => void handleUpdateButtonClick());
         on('rw_ui_update_btn', 'click', () => void handleUpdateButtonClick());
 
@@ -2572,6 +2701,13 @@ export function createWorkbenchUI({
             sync();
             refresh();
         });
+        for (const id of draftRemovalSwitches) {
+            on(id, 'change', e => {
+                getSettings().removeDraftAfterAutoRewrite = e.target.checked;
+                saveSettings();
+                syncEntryIndicators();
+            });
+        }
 
         // Experience mode switch (奶人模式 vs 高手模式) right beside auto-rewrite
         const setExperienceMode = nextMode => {
@@ -2851,6 +2987,7 @@ export function createWorkbenchUI({
                 if (dl) dl.innerHTML = models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
                 globalThis.toastr?.success(`成功拉取 ${models.length} 个审稿可用模型`);
             } catch (err) {
+                onDiagnosticError?.('critic-models-failed', err);
                 globalThis.toastr?.error(err.message);
             } finally {
                 btn.disabled = false;
@@ -2866,6 +3003,7 @@ export function createWorkbenchUI({
                 const res = await testAuxConnection(getSettings().critic, '审稿模型连通测试');
                 globalThis.toastr?.success(`审稿模型连通成功 (${formatDuration(res.elapsedMs)})：${res.preview}`);
             } catch (err) {
+                onDiagnosticError?.('critic-connection-failed', err);
                 globalThis.toastr?.error(`审稿模型测试失败：${err.message}`);
             } finally {
                 btn.disabled = false;
@@ -2874,6 +3012,46 @@ export function createWorkbenchUI({
         });
 
         // Rewriter routing
+        on('rw_rewriter_api_preset', 'change', e => {
+            onRoute({ rewriterApiPresetId: e.target.value });
+            renderModelsTab();
+            renderOverview();
+        });
+        on('rw_rewriter_api_add', 'click', () => {
+            const cfg = getSettings();
+            const id = `api-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+            const preset = { id, name: `重写 API ${cfg.rewriterApiPresets.length + 1}`, url: '', key: '', model: '' };
+            onRoute({ rewriterApiPresets: [...cfg.rewriterApiPresets, preset], rewriterApiPresetId: id });
+            renderModelsTab();
+            q('rw_rewriter_api_name')?.focus();
+        });
+        on('rw_rewriter_api_remove', 'click', () => {
+            const cfg = getSettings();
+            onRoute({ rewriterApiPresets: cfg.rewriterApiPresets.filter(item => item.id !== cfg.rewriterApiPresetId), rewriterApiPresetId: '' });
+            renderModelsTab();
+            renderOverview();
+        });
+        const saveApiPreset = () => {
+            const cfg = getSettings();
+            const preset = cfg.rewriterApiPresets.find(item => item.id === cfg.rewriterApiPresetId);
+            if (!preset) return;
+            // API Manager sets all inputs before dispatching their change events.
+            // Save the whole form before a render reads the preset back into it.
+            const values = Object.fromEntries(API_PRESET_FIELDS.map(field => [field, q(`rw_rewriter_api_${field}`).value]));
+            if (API_PRESET_FIELDS.every(field => preset[field] === values[field])) return;
+            if (preset.url !== values.url || preset.key !== values.key) {
+                const next = { ...preset, ...values };
+                onRoute({ rewriterApiPresets: cfg.rewriterApiPresets.map(item => item === preset ? next : item) });
+            } else {
+                Object.assign(preset, values);
+                saveSettings();
+            }
+            renderModelsTab();
+            renderOverview();
+        };
+        for (const field of API_PRESET_FIELDS) {
+            on(`rw_rewriter_api_${field}`, 'change', saveApiPreset);
+        }
         on('rw_rewriter_profile', 'change', e => {
             onRoute({ profileId: e.target.value });
             renderModelsTab();
@@ -3069,6 +3247,7 @@ export function createWorkbenchUI({
                 if (dl) dl.innerHTML = models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
                 globalThis.toastr?.success(`成功拉取 ${models.length} 个分析模型`);
             } catch (err) {
+                onDiagnosticError?.('analyzer-models-failed', err);
                 globalThis.toastr?.error(err.message);
             } finally {
                 btn.disabled = false;
@@ -3082,6 +3261,7 @@ export function createWorkbenchUI({
                 const res = await testAuxConnection(resolveAnalyzerConfig(getSettings()), '分析模型连通测试');
                 globalThis.toastr?.success(`分析模型连通成功 (${formatDuration(res.elapsedMs)})：${res.preview}`);
             } catch (err) {
+                onDiagnosticError?.('analyzer-connection-failed', err);
                 globalThis.toastr?.error(`分析模型测试失败：${err.message}`);
             } finally {
                 btn.disabled = false;
@@ -3405,6 +3585,10 @@ export function createWorkbenchUI({
         if (autoToggle) autoToggle.checked = active;
         const easyAutoToggle = q('rw_easy_auto_toggle');
         if (easyAutoToggle) easyAutoToggle.checked = active;
+        for (const id of draftRemovalSwitches) {
+            const toggle = q(id);
+            if (toggle) toggle.checked = cfg.removeDraftAfterAutoRewrite;
+        }
         const autoDot = q('rw_auto_dot');
         if (autoDot) autoDot.classList.toggle('is-on', active);
         const autoText = q('rw_auto_text');
@@ -3685,6 +3869,7 @@ export function createWorkbenchUI({
         }
         if (disposed) return;
 
+        if (!check.ok) onDiagnosticError?.('update-check-failed', new Error(check.error || '更新检查失败'));
         if (check.ok && check.hasUpdate) {
             latestRemoteVersion = check.remoteVersion;
             renderUpdateBadge();
@@ -3825,10 +4010,10 @@ export function createWorkbenchUI({
             ? (v.status || '正在重写…')
             : v.waiting
                 ? '等待保存后自动重写…'
-                : v.blocker || (v.link?.original ? '原稿' : v.stopped ? '已停止，重写稿已保留' : v.link ? `第 ${v.reply.swipeId + 1}/${v.swipeCount} 版` : '');
+                : v.queueStatus || v.blocker || (v.link?.original ? '原稿' : v.stopped ? '已停止，重写稿已保留' : v.link ? `第 ${v.reply.swipeId + 1}/${v.swipeCount} 版` : '');
         const meta = bar.querySelector('[data-meta]');
         meta.hidden = !caption;
-        bar.querySelector('[data-indicator]').hidden = (!v.busy && !v.waiting) || v.cancelled || v.stopping;
+        bar.querySelector('[data-indicator]').hidden = !(v.busy || v.waiting || v.queueStatus) || v.cancelled || v.stopping;
         bar.querySelector('[data-caption]').textContent = caption;
         const timeEl = bar.querySelector('[data-time]');
         const elapsed = v.timing && v.busy ? formatDuration(Date.now() - v.timing.rewriteStartedAt) : '';
@@ -4032,6 +4217,8 @@ export function createWorkbenchUI({
 
     function dispose() {
         disposed = true;
+        diagnosticRead++;
+        diagnosticText = '';
         cancelActiveDialog();
         diffState.aiAbort?.abort();
         labState.abort?.abort();
