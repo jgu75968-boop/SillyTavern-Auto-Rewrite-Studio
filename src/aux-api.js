@@ -240,10 +240,26 @@ export async function readSseStream(resp, onChunk) {
     return out.trim();
 }
 
+function sanitizeApiKey(raw) {
+    return String(raw ?? '').replace(/[\r\n]+/g, '').trim();
+}
+
+function assertValidHttpUrl(url, label = 'API Base URL') {
+    let parsed;
+    try {
+        parsed = new URL(url);
+    } catch {
+        throw new AuxApiError(`${label} 格式无效，请以 http:// 或 https:// 开头`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new AuxApiError(`${label} 格式无效，请以 http:// 或 https:// 开头`);
+    }
+}
+
 export function buildCustomProxyBody(customApi, messages, stream) {
     const reverseProxy = normalizeBaseUrl(customApi.url);
     const effort = String(customApi.reasoningEffort || '').trim();
-    const apiKey = String(customApi.key || '').trim();
+    const apiKey = sanitizeApiKey(customApi.key);
     const hasTemp = customApi.temperature !== '' && customApi.temperature != null && Number.isFinite(Number(customApi.temperature));
     const maxTokNum = customApi.maxTokens !== '' && customApi.maxTokens != null ? Number(customApi.maxTokens) : NaN;
     const common = {
@@ -273,7 +289,7 @@ export function buildCustomProxyBody(customApi, messages, stream) {
         body = {
             chat_completion_source: 'openai',
             reverse_proxy: reverseProxy,
-            proxy_password: customApi.key || '',
+            proxy_password: apiKey,
             ...common,
         };
     }
@@ -302,7 +318,7 @@ async function fetchModelsAtBaseUrl(ctx, baseUrl, key, signal) {
         body: JSON.stringify({
             chat_completion_source: 'openai',
             reverse_proxy: baseUrl,
-            proxy_password: key || '',
+            proxy_password: sanitizeApiKey(key),
         }),
         signal,
     });
@@ -320,13 +336,14 @@ async function fetchModelsAtBaseUrl(ctx, baseUrl, key, signal) {
     return extractModelIdsFromResponse(data);
 }
 
-export async function fetchAuxCustomModels({ url, key, timeoutSec = 30 } = {}) {
+export async function fetchAuxCustomModels({ url, key, timeoutSec = 30, signal: externalSignal } = {}) {
     const ctx = getContext?.();
     if (!ctx) throw new AuxApiError('SillyTavern 上下文尚未就绪');
     const baseUrl = normalizeBaseUrl(url);
     if (!baseUrl) throw new AuxApiError('请先填写 API Base URL 再拉取模型列表');
+    assertValidHttpUrl(baseUrl, 'API Base URL');
 
-    return withTimeout(timeoutSec, undefined, '拉取模型列表', async signal => {
+    return withTimeout(timeoutSec, externalSignal, '拉取模型列表', async signal => {
         try {
             const models = await fetchModelsAtBaseUrl(ctx, baseUrl, key, signal);
             if (models.length) return models;
@@ -342,6 +359,7 @@ export async function fetchAuxCustomModels({ url, key, timeoutSec = 30 } = {}) {
                 if (alt !== baseUrl) {
                     const altModels = await fetchModelsAtBaseUrl(ctx, alt, key, signal);
                     if (altModels.length) return altModels;
+                    throw new AuxApiError('接口连通但未返回模型，请确认支持 /models 或手动填写模型名');
                 }
             }
             throw err;
@@ -389,6 +407,7 @@ async function callViaCustomOpenAi(ctx, config, messages, { signal, onChunk, lab
     if (!reverseProxy || !String(customApi.model || '').trim()) {
         throw new AuxApiError('独立 API 配置不完整，请填写 API Base URL 和模型名称');
     }
+    assertValidHttpUrl(reverseProxy, '独立 API Base URL');
 
     const stream = Boolean(customApi.stream);
     const body = buildCustomProxyBody({

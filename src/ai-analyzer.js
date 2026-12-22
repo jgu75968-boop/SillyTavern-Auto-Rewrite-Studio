@@ -126,7 +126,7 @@ export function parseVerdictBlock(rawText) {
     }
 
     const parseScore = key => {
-        const sm = body.match(new RegExp(`${key}\\s*[:：]\\s*([0-9]+(?:\\.[0-9]+)?)`, 'i'));
+        const sm = body.match(new RegExp(`${key}\\s*[:：]\\s*[*_\`"'【\\[（(\\s]*([0-9]+(?:\\.[0-9]+)?)`, 'i'));
         if (!sm) return null;
         const n = Number(sm[1]);
         return Number.isFinite(n) ? Math.max(0, Math.min(10, n)) : null;

@@ -71,7 +71,22 @@ let mvuReadyAt = 0;
 let status = '等待下一次生成';
 const subscriptions = [];
 const registeredCommands = [];
+const deferredTimers = new Set();
 const quickDrafts = new Map();
+
+function scheduleDeferredTask(fn, delayMs) {
+    const id = setTimeout(() => {
+        deferredTimers.delete(id);
+        fn();
+    }, delayMs);
+    deferredTimers.add(id);
+    return id;
+}
+
+function clearDeferredTimers() {
+    for (const id of deferredTimers) clearTimeout(id);
+    deferredTimers.clear();
+}
 const baseRouting = createModelRouting();
 const routing = createRewriterRouting({ baseRouting, getContext });
 const presetRouting = createPresetRouting({
@@ -780,6 +795,30 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
     }
     if (!matches(attempt, ctx) || !isIdle(ctx) || composerBusy()) { notice?.finish(false); return; }
 
+    // Pre-flight validation: catch broken Stage 2 custom API / profile / preset config BEFORE
+    // spending Stage 1 Critic tokens or mutating chat / saving to disk.
+    const needsModelRoute = cfg.rewriterApiMode === 'custom_openai' || Boolean(cfg.profileId) || Boolean(cfg.model?.trim());
+    if (needsModelRoute) {
+        const routeCheck = routing.describe(cfg);
+        if (routeCheck?.error) {
+            notice?.finish(false);
+            setStatus(`重写模型配置异常：${routeCheck.error}`);
+            globalThis.toastr?.warning(`无法开始重写：${routeCheck.error}`, '墨韵审校');
+            ui?.openWorkbench?.('models');
+            return;
+        }
+    }
+    if (cfg.rewriterPreset?.trim()) {
+        const presetCheck = presetRouting.describe(cfg);
+        if (presetCheck?.error) {
+            notice?.finish(false);
+            setStatus(`重写预设配置异常：${presetCheck.error}`);
+            globalThis.toastr?.warning(`无法开始重写：${presetCheck.error}`, '墨韵审校');
+            ui?.openWorkbench?.('models');
+            return;
+        }
+    }
+
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
     const isDual = cfg.pipelineMode === 'dual';
@@ -1059,7 +1098,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
                 : '重写已完成，原稿已保存为上一版'));
         if (job.mvuDeferred && !job.stopRequested && !job.cancelled) {
             setStatus(cfg.deferDatabaseUpdate ? '重写已完成，正在触发 MVU 额外模型解析与数据库更新…' : '重写已完成，正在触发 MVU 额外模型解析…');
-            setTimeout(() => {
+            scheduleDeferredTask(() => {
                 const liveCtx = getContext();
                 if (!installed || running || !isIdle(liveCtx) || chatKey(liveCtx) !== job.key || liveCtx.chat[job.index] !== job.source) return;
                 void triggerMvuExtraAnalysis(liveCtx).then(res => {
@@ -1081,7 +1120,7 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         }
         if (cfg.deferDatabaseUpdate && !job.stopRequested && !job.cancelled) {
             if (!job.mvuDeferred) setStatus('重写已完成，正在触发数据库增量更新…');
-            setTimeout(() => {
+            scheduleDeferredTask(() => {
                 const liveCtx = getContext();
                 if (!installed || running || !isIdle(liveCtx) || chatKey(liveCtx) !== job.key || liveCtx.chat[job.index] !== job.source) return;
                 void triggerDatabaseUpdate().then(res => {
@@ -1551,6 +1590,7 @@ export function enable() {
     ]) {
         subscribe(type, () => {
             storyOracleBridge?.restore?.();
+            clearDeferredTimers();
             clearPending();
             cycle = null;
             if (running) {
@@ -1559,7 +1599,7 @@ export function enable() {
                 ui?.cancelActiveDialog?.();
                 if (running.inplace) clearInplacePrompts(running);
                 clearRewriterExtraPrompts(getContext(), running);
-                running.route?.release();
+                running.route?.release({ skipRestore: type === events.CONNECTION_PROFILE_LOADED });
                 running.presetRoute?.release();
                 running.timing.finishedAt ??= Date.now();
             }
@@ -1606,6 +1646,7 @@ function resumeBackgroundWork() {
 export function disable() {
     installed = false;
     streamGuard.reset();
+    clearDeferredTimers();
     clearPending();
     cycle = null;
     scheduler?.dispose();

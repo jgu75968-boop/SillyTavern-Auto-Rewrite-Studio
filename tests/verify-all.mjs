@@ -1661,6 +1661,64 @@ await (async () => {
 
     console.log('  [PASS] rewriter-custom-routing & all v5.3.0 bug-fix regressions verified');
     passed++;
+
+    // 20d: v5.3.1 Round-2 deep audit regression tests
+    // - reasoning_effort override on CHAT_COMPLETION_SETTINGS_READY + external source switch protection on release()
+    let capturedSignal = null;
+    const rr2 = createRewriterRouting({
+        baseRouting,
+        getContext: () => ctx,
+        fetchCustomModels: async ({ signal }) => { capturedSignal = signal; return ['o3']; },
+    });
+    const fakeCtrl = new AbortController();
+    await rr2.refreshModels(customSel, fakeCtrl.signal);
+    assert.equal(capturedSignal, fakeCtrl.signal, 'refreshModels must forward AbortSignal');
+
+    const hEffort = rr2.acquire({
+        rewriterApiMode: 'custom_openai',
+        rewriterCustomApi: { url: 'https://custom.test', key: ' sk-rw\r\n ', model: 'o3', reasoningEffort: 'low' },
+    }, () => true);
+    assert.equal(liveSettings.custom_include_headers, JSON.stringify({ Authorization: 'Bearer sk-rw' }), 'Must strip whitespace/newlines from pasted API key');
+    const effortPayload = { chat_completion_source: 'custom', reasoning_effort: 'high' };
+    emitter.emit('cc_ready', effortPayload);
+    assert.equal(effortPayload.reasoning_effort, 'low', 'Must override top-level reasoning_effort for OpenAI reasoning models');
+    // Simulate external CONNECTION_PROFILE_LOADED switching source to claude with empty reverse_proxy
+    liveSettings.chat_completion_source = 'claude';
+    liveSettings.custom_url = 'https://other.profile/v1';
+    liveSettings.reverse_proxy = '';
+    hEffort.release();
+    assert.equal(liveSettings.chat_completion_source, 'claude', 'External source switch must not be overwritten on release()');
+    assert.equal(liveSettings.reverse_proxy, '', 'Must not restore stale reverse_proxy onto newly loaded external profile');
+    // Restore liveSettings for cleanliness
+    liveSettings.chat_completion_source = 'openai';
+
+    // - aux-api strips whitespace/newlines from proxy_password
+    const trimmedProxyBody = buildCustomProxyBody({ url: 'https://api.example.com', key: '  sk-clean\n ', model: 'm' }, [{ role: 'user', content: 'hi' }], false);
+    assert.equal(trimmedProxyBody.proxy_password, 'sk-clean');
+
+    // - ai-analyzer parses Markdown-bold scores like **8.5**/10
+    const boldVerdict = parseComparisonReport('<verdict>\nwinner: **甲**\nscore_a: **8.5**/10\nscore_b: `7.2`\n</verdict>\n说明');
+    assert.equal(boldVerdict.verdict.winner, 'A');
+    assert.equal(boldVerdict.verdict.scoreA, 8.5);
+    assert.equal(boldVerdict.verdict.scoreB, 7.2);
+
+    // - diff-engine strips multiple malformed <pre>...<pre> blocks
+    const multiBadPre = extractProse('<pre>笔记一<pre>第一段正文。<pre>笔记二<pre>第二段正文。', { stripAnalysis: true });
+    assert.equal(multiBadPre.prose, '第一段正文。第二段正文。');
+
+    // - index.js preflight validation & timer tracking + workbench-ui v5.3.1 guards
+    const idxJs2 = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const wbJs2 = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+    assert.ok(idxJs2.includes('const needsModelRoute = cfg.rewriterApiMode === \'custom_openai\''));
+    assert.ok(idxJs2.includes('scheduleDeferredTask('));
+    assert.ok(idxJs2.includes('clearDeferredTimers()'));
+    assert.ok(idxJs2.includes('skipRestore: type === events.CONNECTION_PROFILE_LOADED'));
+    assert.ok(wbJs2.includes('maxTokens: 1024'));
+    assert.ok(wbJs2.includes('validateRewriterCustomConfig(cfg.rewriterCustomApi)'));
+    assert.ok(!wbJs2.includes('diffState.lastDiff || computeTextDiff'));
+
+    console.log('  [PASS] v5.3.1 deep-audit fixes (preflight, reasoning_effort, external profile switch, key trim, bold scores)');
+    passed++;
 })();
 
 console.log(`\nAll ${passed} tests passed!`);

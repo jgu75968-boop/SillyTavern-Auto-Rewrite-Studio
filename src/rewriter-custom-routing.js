@@ -14,37 +14,42 @@ export function normalizeRewriterCustomApi(raw) {
     return { url, key, model, reasoningEffort };
 }
 
+function sanitizeKey(raw) {
+    return String(raw ?? '').replace(/[\r\n]+/g, '').trim();
+}
+
 export function validateRewriterCustomConfig(raw) {
     const cfg = normalizeRewriterCustomApi(raw);
     const normalizedUrl = normalizeBaseUrl(cfg.url);
+    const apiKey = sanitizeKey(cfg.key);
     if (!normalizedUrl) {
-        return { ok: false, normalizedUrl: '', model: cfg.model.trim(), apiKey: cfg.key.trim(), reasoningEffort: cfg.reasoningEffort, error: '请填写自定义重写 API 的 Base URL' };
+        return { ok: false, normalizedUrl: '', model: cfg.model.trim(), apiKey, reasoningEffort: cfg.reasoningEffort, error: '请填写自定义重写 API 的 Base URL' };
     }
     let parsed;
     try {
         parsed = new URL(normalizedUrl);
     } catch {
-        return { ok: false, normalizedUrl, model: cfg.model.trim(), apiKey: cfg.key.trim(), reasoningEffort: cfg.reasoningEffort, error: '自定义重写 API Base URL 格式无效，请以 http:// 或 https:// 开头' };
+        return { ok: false, normalizedUrl, model: cfg.model.trim(), apiKey, reasoningEffort: cfg.reasoningEffort, error: '自定义重写 API Base URL 格式无效，请以 http:// 或 https:// 开头' };
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return { ok: false, normalizedUrl, model: cfg.model.trim(), apiKey: cfg.key.trim(), reasoningEffort: cfg.reasoningEffort, error: '自定义重写 API Base URL 格式无效，请以 http:// 或 https:// 开头' };
+        return { ok: false, normalizedUrl, model: cfg.model.trim(), apiKey, reasoningEffort: cfg.reasoningEffort, error: '自定义重写 API Base URL 格式无效，请以 http:// 或 https:// 开头' };
     }
     const model = cfg.model.trim();
     if (!model) {
-        return { ok: false, normalizedUrl, model: '', apiKey: cfg.key.trim(), reasoningEffort: cfg.reasoningEffort, error: '请填写或拉取自定义重写模型名称' };
+        return { ok: false, normalizedUrl, model: '', apiKey, reasoningEffort: cfg.reasoningEffort, error: '请填写或拉取自定义重写模型名称' };
     }
     return {
         ok: true,
         normalizedUrl,
         model,
-        apiKey: cfg.key.trim(),
+        apiKey,
         reasoningEffort: cfg.reasoningEffort,
         error: '',
     };
 }
 
 function catalogKey(url, key) {
-    return JSON.stringify([normalizeBaseUrl(url), String(key || '').trim()]);
+    return JSON.stringify([normalizeBaseUrl(url), sanitizeKey(key)]);
 }
 
 function serializeValue(val) {
@@ -98,7 +103,7 @@ export function createRewriterRouting({
             return baseRouting.refreshModels(selection, signal);
         }
         const customCfg = normalizeRewriterCustomApi(selection.rewriterCustomApi);
-        const ids = await fetchCustomModels({ url: customCfg.url, key: customCfg.key });
+        const ids = await fetchCustomModels({ url: customCfg.url, key: sanitizeKey(customCfg.key), signal });
         const list = (Array.isArray(ids) ? ids : [])
             .filter(id => typeof id === 'string' && id.trim())
             .map(id => {
@@ -163,6 +168,11 @@ export function createRewriterRouting({
             if (!acceptsRequest() || !data || data.chat_completion_source !== 'custom') return;
             data.secret_id = REWRITER_CUSTOM_NO_SECRET_ID;
             data[CUSTOM_STREAM_SYM] = true;
+            // Also override top-level reasoning_effort so ST backend does not clobber
+            // custom_include_body with the main preset's reasoning_effort on OpenAI reasoning models.
+            if (check.reasoningEffort) {
+                data.reasoning_effort = check.reasoningEffort;
+            }
         };
         if (eventName && typeof ctx.eventSource?.on === 'function') {
             ctx.eventSource.on(eventName, injectCustomGuard);
@@ -173,23 +183,29 @@ export function createRewriterRouting({
 
         return {
             label: `自定义 API / ${check.model}`,
-            release() {
+            release({ preserveExternal = true, skipRestore = false } = {}) {
                 if (released) return;
                 released = true;
                 if (eventName && typeof ctx.eventSource?.removeListener === 'function') {
                     ctx.eventSource.removeListener(eventName, injectCustomGuard);
                 }
-                for (const [field, appliedSig] of applied.entries()) {
-                    const curHad = Object.hasOwn(live, field);
-                    const curSig = curHad ? serializeValue(live[field]) : undefined;
-                    // Preserve fields explicitly changed by the user while generation ran.
-                    if (appliedSig !== undefined && curSig !== appliedSig) continue;
-                    const snap = before.get(field);
-                    if (snap?.had) live[field] = snap.value;
-                    else delete live[field];
+                const sourceSwitchedExternally = preserveExternal
+                    && (live.chat_completion_source !== 'custom' || live.custom_url !== check.normalizedUrl);
+                if (!skipRestore && !sourceSwitchedExternally) {
+                    for (const [field, appliedSig] of applied.entries()) {
+                        const curHad = Object.hasOwn(live, field);
+                        const curSig = curHad ? serializeValue(live[field]) : undefined;
+                        // Preserve fields explicitly changed by the user while generation ran.
+                        if (preserveExternal && appliedSig !== undefined && curSig !== appliedSig) continue;
+                        const snap = before.get(field);
+                        if (snap?.had) live[field] = snap.value;
+                        else delete live[field];
+                    }
                 }
                 active = null;
-                getContext?.()?.saveSettingsDebounced?.();
+                if (!skipRestore && !sourceSwitchedExternally) {
+                    getContext?.()?.saveSettingsDebounced?.();
+                }
             },
         };
     }
