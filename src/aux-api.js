@@ -262,6 +262,7 @@ export function buildCustomProxyBody(customApi, messages, stream) {
         body = {
             chat_completion_source: 'custom',
             custom_url: reverseProxy,
+            secret_id: '__arw_no_secret__',
             custom_include_body: JSON.stringify({ reasoning_effort: effort }),
             ...common,
         };

@@ -458,7 +458,9 @@ export function buildPromptOptimizeMessages({
         ? '独立审稿模型 · 系统提示词'
         : targetKind === 'dual_handoff'
             ? '双模型模式 · 审稿转重写交接模板（必须保留 {{critique}} 与 {{quickBlock}} 占位符）'
-            : '修改意见仓库条目';
+            : targetKind === 'rewriter_extra'
+                ? '正文重写模型 · 额外注入提示词（仅重写阶段临时生效）'
+                : '修改意见仓库条目';
 
     const sections = [
         `=== 优化目标 ===\n目标类型：${kindLabel}\n目标名称：${targetName}`,

@@ -73,11 +73,18 @@ const {
     ensureBuiltinFeedbackPresets,
 } = await import('../src/builtin-prompts.js');
 const {
+    buildPromptOptimizeMessages,
     parseComparisonReport,
     parsePromptOptimization,
     resolveBlindPass,
     combineCrossPassResults,
 } = await import('../src/ai-analyzer.js');
+const {
+    REWRITER_CUSTOM_NO_SECRET_ID,
+    createRewriterRouting,
+    normalizeRewriterCustomApi,
+    validateRewriterCustomConfig,
+} = await import('../src/rewriter-custom-routing.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -209,6 +216,7 @@ test('all internal module imports resolve to existing files and ST core imports 
         'src/mvu-defer.js',
         'src/database-defer.js',
         'src/rewriter-prompt.js',
+        'src/rewriter-custom-routing.js',
         'src/preset-routing.js',
         'src/story-oracle-defer.js',
         'src/diff-engine.js',
@@ -1478,5 +1486,181 @@ test('P2: feedback-library repair & rebindPreset, critic-cache fallback memory, 
     assert.ok(mdHtml.includes('<code>*bold*</code>'));
     assert.ok(mdHtml.includes('<hr />'));
 });
+
+console.log('\n20) v5.3.0 Custom Rewriter Routing & Full-Audit Bug Fix Tests');
+await (async () => {
+    // 20a: normalizeRewriterCustomApi & validateRewriterCustomConfig
+    const norm = normalizeRewriterCustomApi({ url: 'https://api.example.com', key: 'sk-1', model: 'gpt-4o', reasoningEffort: 'invalid' });
+    assert.equal(norm.reasoningEffort, '', 'Invalid reasoningEffort must reset to empty string');
+    assert.equal(validateRewriterCustomConfig({ url: '', model: 'm' }).ok, false, 'Empty URL must fail');
+    assert.equal(validateRewriterCustomConfig({ url: 'ftp://api.example.com', model: 'm' }).ok, false, 'Non-HTTP(S) URL must fail');
+    assert.equal(validateRewriterCustomConfig({ url: 'https://api.example.com', model: '   ' }).ok, false, 'Empty model must fail');
+    const valid = validateRewriterCustomConfig({ url: 'https://api.example.com', key: ' sk-abc ', model: ' gemini-2.5-pro ', reasoningEffort: 'high' });
+    assert.equal(valid.ok, true);
+    assert.equal(valid.normalizedUrl, 'https://api.example.com/v1');
+    assert.equal(valid.model, 'gemini-2.5-pro');
+    assert.equal(valid.apiKey, 'sk-abc');
+    assert.equal(valid.reasoningEffort, 'high');
+
+    // 20b: connection_profile delegation + custom_openai acquire/guard/release/restore
+    let delegatedCalls = 0;
+    const baseRouting = {
+        describe: () => ({ supported: true, profiles: [{ id: 'p1', name: 'P1', api: 'openai' }], models: [], label: '当前 API', model: 'main-model', error: '' }),
+        refreshModels: async () => { delegatedCalls++; return [{ id: 'delegated', label: 'delegated' }]; },
+        acquire: () => { delegatedCalls++; return { label: 'delegated', release() {} }; },
+        setMainProfile: () => true,
+        setMainModel: () => true,
+    };
+
+    const events = {};
+    const emitter = {
+        on(ev, fn) { (events[ev] ||= []).push(fn); },
+        removeListener(ev, fn) {
+            const list = events[ev];
+            if (!list) return;
+            const i = list.indexOf(fn);
+            if (i > -1) list.splice(i, 1);
+        },
+        emit(ev, data) { for (const fn of (events[ev] || []).slice()) fn(data); },
+    };
+    const liveSettings = {
+        chat_completion_source: 'openai',
+        custom_url: 'https://old.example.com/v1',
+        custom_model: 'old-model',
+        reverse_proxy: 'https://proxy.example.com',
+        proxy_password: 'old-proxy-password',
+        custom_include_headers: '{"X-Old":"1"}',
+        custom_include_body: '{"old":true}',
+        custom_exclude_body: 'seed',
+        custom_prompt_post_processing: 'merge',
+        temp_openai: 0.9,
+        prompts: [{ identifier: 'main', content: 'main-prompt' }],
+        prompt_order: [],
+    };
+    let savedCount = 0;
+    const ctx = {
+        mainApi: 'openai',
+        chatCompletionSettings: liveSettings,
+        eventTypes: { CHAT_COMPLETION_SETTINGS_READY: 'cc_ready' },
+        eventSource: emitter,
+        saveSettingsDebounced() { savedCount++; },
+    };
+
+    const rr = createRewriterRouting({
+        baseRouting,
+        getContext: () => ctx,
+        fetchCustomModels: async () => ['claude-sonnet-4', 'gemini-2.5-pro'],
+    });
+
+    // Delegation when mode is connection_profile (default)
+    rr.acquire({ rewriterApiMode: 'connection_profile' });
+    await rr.refreshModels({ rewriterApiMode: 'connection_profile' });
+    assert.equal(delegatedCalls, 2, 'connection_profile mode must delegate directly to untouched model-routing');
+
+    // Describe & refreshModels caching for custom_openai
+    const customSel = {
+        rewriterApiMode: 'custom_openai',
+        rewriterCustomApi: { url: 'https://custom.test', key: 'sk-rw', model: 'gemini-2.5-pro', reasoningEffort: 'medium' },
+    };
+    const fetched = await rr.refreshModels(customSel);
+    assert.deepEqual(fetched.map(m => m.id), ['claude-sonnet-4', 'gemini-2.5-pro']);
+    const desc = rr.describe(customSel);
+    assert.equal(desc.apiMode, 'custom_openai');
+    assert.equal(desc.customValid, true);
+    assert.equal(desc.customModels.length, 2);
+    assert.equal(desc.label, '自定义 OpenAI API');
+
+    // Acquire mutates only connection fields, leaves preset fields untouched, isolates secret_id
+    const handle = rr.acquire(customSel, () => true);
+    assert.equal(handle.label, '自定义 API / gemini-2.5-pro');
+    assert.equal(liveSettings.chat_completion_source, 'custom');
+    assert.equal(liveSettings.custom_url, 'https://custom.test/v1');
+    assert.equal(liveSettings.custom_model, 'gemini-2.5-pro');
+    assert.equal(liveSettings.reverse_proxy, '');
+    assert.equal(liveSettings.proxy_password, '');
+    assert.equal(liveSettings.custom_include_headers, JSON.stringify({ Authorization: 'Bearer sk-rw' }));
+    assert.equal(liveSettings.custom_include_body, JSON.stringify({ reasoning_effort: 'medium' }));
+    assert.equal(liveSettings.custom_exclude_body, '');
+    // Disjoint from preset-routing fields
+    assert.equal(liveSettings.custom_prompt_post_processing, 'merge');
+    assert.equal(liveSettings.temp_openai, 0.9);
+    assert.equal(liveSettings.prompts[0].content, 'main-prompt');
+
+    const payload = { chat_completion_source: 'custom', secret_id: 'unrelated-st-secret' };
+    emitter.emit('cc_ready', payload);
+    assert.equal(payload.secret_id, REWRITER_CUSTOM_NO_SECRET_ID, 'Must isolate secret_id from ST saved custom secrets');
+    assert.equal(payload[Symbol.for('st.auto-rewrite.custom-stream')], true);
+
+    // Concurrent edit preservation on release()
+    liveSettings.custom_model = 'user-edited-mid-flight';
+    handle.release();
+    handle.release(); // idempotent
+    assert.equal(liveSettings.custom_model, 'user-edited-mid-flight', 'Must preserve user edit made mid-generation');
+    assert.equal(liveSettings.chat_completion_source, 'openai');
+    assert.equal(liveSettings.custom_url, 'https://old.example.com/v1');
+    assert.equal(liveSettings.reverse_proxy, 'https://proxy.example.com');
+    assert.equal(liveSettings.proxy_password, 'old-proxy-password');
+    assert.equal(liveSettings.custom_include_headers, '{"X-Old":"1"}');
+    assert.equal(liveSettings.custom_include_body, '{"old":true}');
+    assert.equal(liveSettings.custom_exclude_body, 'seed');
+    assert.ok(savedCount >= 1);
+
+    // Keyless custom API must not send empty Authorization header
+    const keylessHandle = rr.acquire({
+        rewriterApiMode: 'custom_openai',
+        rewriterCustomApi: { url: 'http://127.0.0.1:8080', key: '', model: 'local-llm', reasoningEffort: '' },
+    }, () => true);
+    assert.equal(liveSettings.custom_include_headers, '');
+    assert.equal(liveSettings.custom_include_body, '');
+    const keylessPayload = { chat_completion_source: 'custom', secret_id: 'other-secret' };
+    emitter.emit('cc_ready', keylessPayload);
+    assert.equal(keylessPayload.secret_id, REWRITER_CUSTOM_NO_SECRET_ID, 'Keyless custom API must still block ST saved secret fallback');
+    keylessHandle.release();
+
+    // 20c: Full-audit bug fixes verification
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+
+    // Bug #1: release order route BEFORE presetRoute in outer finally and disable()
+    const releasePairCount = (idxJs.match(/job\.route\?\.release\(\);\s*\n\s*job\.presetRoute\?\.release\(\);/g) || []).length;
+    assert.ok(releasePairCount >= 3, `Expected route released before presetRoute in inner finally, outer finally, and disable() (found ${releasePairCount})`);
+    assert.ok(!idxJs.includes('job.presetRoute?.release();\n        job.route?.release();'));
+
+    // Bug #2: aux-api isolates secret_id when reasoningEffort switches to custom source
+    const effortBody = buildCustomProxyBody({ url: 'https://api.example.com', key: '', model: 'm', reasoningEffort: 'low' }, [{ role: 'user', content: 'hi' }], false);
+    assert.equal(effortBody.secret_id, '__arw_no_secret__');
+    assert.equal(effortBody.custom_include_headers, undefined);
+
+    // Bug #9: ai-analyzer recognizes rewriter_extra targetKind
+    const optMsgs = buildPromptOptimizeMessages({ targetName: '跳过思维链', targetKind: 'rewriter_extra', currentPrompt: '原文' });
+    assert.ok(optMsgs[1].content.includes('正文重写模型 · 额外注入提示词'));
+
+    // Bug #9: renderRewritePlanMarkdown protects code spans and renders <hr />
+    const planHtml = renderRewritePlanMarkdown('保留 `*literal*` 标签\n---\n下一节');
+    assert.ok(planHtml.includes('<code>*literal*</code>'));
+    assert.ok(planHtml.includes('<hr />'));
+
+    // Bug #3/#4/#5/#6/#7/#8/#10 + UI controls checks
+    assert.ok(idxJs.includes('ui?.onContextChanged?.()'));
+    assert.ok(wbJs.includes('function onContextChanged()'));
+    assert.ok(wbJs.includes('diffState.aiAbort !== ctrl'));
+    assert.ok(wbJs.includes('labState.abort !== ctrl'));
+    assert.ok(wbJs.includes('builtinKey: undefined'));
+    assert.ok(wbJs.includes('function closeDialog({ invokeCancel = false } = {})'));
+    assert.ok(wbJs.includes('critiqueSource?.revision?.criticModel'));
+    assert.ok(wbJs.includes('rw_rewriter_api_mode'));
+    assert.ok(wbJs.includes('rw_rewriter_custom_url'));
+    assert.ok(wbJs.includes('rw_rewriter_custom_key_vis'));
+    assert.ok(wbJs.includes('rw_rewriter_custom_fetch_btn'));
+    assert.ok(wbJs.includes('rw_rewriter_copy_critic_btn'));
+    assert.ok(wbJs.includes('rw_rewriter_test_btn'));
+    assert.ok(wbJs.includes('rw_rewriter_custom_effort'));
+    assert.ok(wbJs.includes('rw_analyzer_key_vis'));
+    assert.ok(wbJs.includes('Boolean(shown?.busy)'));
+    assert.ok(!wbJs.includes('scrollIntoView('));
+
+    console.log('  [PASS] rewriter-custom-routing & all v5.3.0 bug-fix regressions verified');
+    passed++;
+})();
 
 console.log(`\nAll ${passed} tests passed!`);

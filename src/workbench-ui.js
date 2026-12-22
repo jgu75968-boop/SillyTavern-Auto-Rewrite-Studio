@@ -473,11 +473,21 @@ function renderWorkbenchMarkup() {
               <div class="rw-card-head">
                 <div>
                   <div class="rw-card-title">阶段 2 · 重写执行模型（Rewriter）</div>
-                  <div class="rw-card-desc">用于实际生成重写后正文（一体化模式也使用此路由）。留空则沿用首轮对话连接与模型。</div>
+                  <div class="rw-card-desc">用于实际生成重写后正文（一体化模式也使用此路由）。留空则沿用首轮对话连接与模型，也可直接填写自定义 OpenAI 兼容 API。</div>
                 </div>
-                <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_refresh_btn">刷新可用模型</button>
+                <div class="rw-row">
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_refresh_btn">刷新可用模型</button>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_test_btn" style="display:none;">测试重写模型连通</button>
+                </div>
               </div>
-              <div class="rw-grid-2">
+              <div class="rw-field">
+                <label for="rw_rewriter_api_mode">重写模型通道</label>
+                <select id="rw_rewriter_api_mode" class="rw-select">
+                  <option value="connection_profile">沿用主对话 / 酒馆连接配置（Connection Profile · 默认）</option>
+                  <option value="custom_openai">自定义 OpenAI 兼容 API（直接填 URL / Key，无需先配酒馆插头）</option>
+                </select>
+              </div>
+              <div class="rw-grid-2" id="rw_rewriter_profile_wrap">
                 <div class="rw-field">
                   <label for="rw_rewriter_profile">重写专用连接配置（聊天补全）</label>
                   <select id="rw_rewriter_profile" class="rw-select"></select>
@@ -486,6 +496,44 @@ function renderWorkbenchMarkup() {
                   <label for="rw_rewriter_model">重写专用模型型号（留空沿用配置默认）</label>
                   <input type="text" id="rw_rewriter_model" class="rw-input rw-mono" list="rw_rewriter_model_list" placeholder="留空表示使用所选配置的默认模型" />
                   <datalist id="rw_rewriter_model_list"></datalist>
+                </div>
+              </div>
+              <div id="rw_rewriter_custom_wrap" style="display:none; flex-direction:column; gap:10px;">
+                <div class="rw-row-between">
+                  <span class="rw-card-desc" style="margin:0;">仅在重写阶段临时走此接口，结束后自动还原主对话 API，不修改酒馆插头。</span>
+                  <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_copy_critic_btn">一键复制审稿模型 URL/Key</button>
+                </div>
+                <div class="rw-grid-2">
+                  <div class="rw-field">
+                    <label for="rw_rewriter_custom_url">API Base URL</label>
+                    <input type="text" id="rw_rewriter_custom_url" class="rw-input rw-mono" placeholder="https://api.example.com/v1" />
+                  </div>
+                  <div class="rw-field">
+                    <label for="rw_rewriter_custom_key">API Key</label>
+                    <div class="rw-input-group">
+                      <input type="password" id="rw_rewriter_custom_key" class="rw-input rw-mono" placeholder="sk-...（本地无密钥可留空）" />
+                      <button type="button" class="rw-icon-btn" id="rw_rewriter_custom_key_vis" title="显示/隐藏密钥">${ICONS.eye}</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="rw-grid-2 rw-rewriter-custom-row2">
+                  <div class="rw-field">
+                    <label for="rw_rewriter_custom_model">模型名称</label>
+                    <div class="rw-input-group">
+                      <input type="text" id="rw_rewriter_custom_model" class="rw-input rw-mono" placeholder="例如 claude-sonnet-4 / gemini-2.5-pro" list="rw_rewriter_custom_model_datalist" />
+                      <datalist id="rw_rewriter_custom_model_datalist"></datalist>
+                      <button type="button" class="rw-btn rw-btn-sm" id="rw_rewriter_custom_fetch_btn">拉取模型</button>
+                    </div>
+                  </div>
+                  <div class="rw-field rw-pro-only">
+                    <label for="rw_rewriter_custom_effort">Reasoning Effort（可选）</label>
+                    <select id="rw_rewriter_custom_effort" class="rw-select">
+                      <option value="">默认 / 不传</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                    </select>
+                  </div>
                 </div>
               </div>
               <div class="rw-field">
@@ -522,7 +570,7 @@ function renderWorkbenchMarkup() {
             </div>
 
             <div class="rw-easy-banner rw-easy-only">
-              <span>API 配置完直接就能开写啦！留空「重写专用连接配置」会默认沿用你当前主对话的模型。</span>
+              <span>API 配置完直接就能开写啦！留空「重写专用连接配置」默认沿用主对话模型，也可切到「自定义 OpenAI 兼容 API」直接填写 URL/Key。</span>
               <div class="rw-row">
                 <button type="button" class="rw-btn rw-btn-sm rw-btn-primary" id="rw_easy_back_home_btn">返回极简主页 →</button>
               </div>
@@ -597,7 +645,10 @@ function renderWorkbenchMarkup() {
                   </div>
                   <div class="rw-field">
                     <label for="rw_analyzer_key">API Key</label>
-                    <input type="password" id="rw_analyzer_key" class="rw-input rw-mono" placeholder="sk-..." />
+                    <div class="rw-input-group">
+                      <input type="password" id="rw_analyzer_key" class="rw-input rw-mono" placeholder="sk-..." />
+                      <button type="button" class="rw-icon-btn" id="rw_analyzer_key_vis" title="显示/隐藏密钥">${ICONS.eye}</button>
+                    </div>
                   </div>
                 </div>
                 <div class="rw-grid-2">
@@ -1186,22 +1237,16 @@ export function createWorkbenchUI({
     }
 
     function cancelActiveDialog() {
-        const cancel = activeDialogCancel;
-        activeDialogCancel = null;
-        if (cancel) {
-            try { cancel(); } catch {}
-        } else {
-            closeDialog();
-        }
+        closeDialog({ invokeCancel: true });
     }
 
-    function closeDialog() {
+    function closeDialog({ invokeCancel = false } = {}) {
         const cancel = activeDialogCancel;
         activeDialogCancel = null;
         const host = q('rw_dialog_host');
         if (host) host.innerHTML = '';
         syncVisualViewportVars();
-        if (cancel) {
+        if (invokeCancel && cancel) {
             try { cancel(); } catch {}
         }
     }
@@ -1511,7 +1556,9 @@ export function createWorkbenchUI({
         if (!rwHint) return;
         const modelText = route.error
             ? `模型注意：${route.error}`
-            : `当前重写解析目标：${route.label} · ${route.model || '默认模型'}（主对话 API：${route.mainSource || '未知'} / ${route.mainModel || '默认'}）`;
+            : (route.apiMode === 'custom_openai'
+                ? `当前重写解析目标：自定义 OpenAI API · ${route.model}（${route.customUrl}）`
+                : `当前重写解析目标：${route.label} · ${route.model || '默认模型'}（主对话 API：${route.mainSource || '未知'} / ${route.mainModel || '默认'}）`);
         const presetText = presetRoute
             ? (presetRoute.error
                 ? ` ｜ 预设注意：${presetRoute.error}`
@@ -1681,6 +1728,18 @@ export function createWorkbenchUI({
 
         // Rewriter routing
         const route = getRouting();
+        const isCustomRw = cfg.rewriterApiMode === 'custom_openai';
+        const rwApiMode = q('rw_rewriter_api_mode');
+        if (rwApiMode) rwApiMode.value = isCustomRw ? 'custom_openai' : 'connection_profile';
+        const rwProfileWrap = q('rw_rewriter_profile_wrap');
+        const rwCustomWrap = q('rw_rewriter_custom_wrap');
+        const rwRefreshBtn = q('rw_rewriter_refresh_btn');
+        const rwTestBtn = q('rw_rewriter_test_btn');
+        if (rwProfileWrap) rwProfileWrap.style.display = isCustomRw ? 'none' : '';
+        if (rwCustomWrap) rwCustomWrap.style.display = isCustomRw ? 'flex' : 'none';
+        if (rwRefreshBtn) rwRefreshBtn.style.display = isCustomRw ? 'none' : '';
+        if (rwTestBtn) rwTestBtn.style.display = isCustomRw ? '' : 'none';
+
         const rwProf = q('rw_rewriter_profile');
         if (rwProf) {
             const profHtml = `<option value="">沿用当前主对话 API</option>`
@@ -1694,6 +1753,19 @@ export function createWorkbenchUI({
             if (rwList.dataset.optSig !== listHtml) {
                 rwList.innerHTML = listHtml;
                 rwList.dataset.optSig = listHtml;
+            }
+        }
+        const rwCustom = cfg.rewriterCustomApi || {};
+        setVal('rw_rewriter_custom_url', rwCustom.url || '');
+        setVal('rw_rewriter_custom_key', rwCustom.key || '');
+        setVal('rw_rewriter_custom_model', rwCustom.model || '');
+        setVal('rw_rewriter_custom_effort', rwCustom.reasoningEffort || '');
+        const rwCustomList = q('rw_rewriter_custom_model_datalist');
+        if (rwCustomList) {
+            const customListHtml = (route.customModels || []).map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`).join('');
+            if (rwCustomList.dataset.optSig !== customListHtml) {
+                rwCustomList.innerHTML = customListHtml;
+                rwCustomList.dataset.optSig = customListHtml;
             }
         }
         const presetRoute = getPresetRouting?.() || { presets: [], currentPreset: '', selected: '', promptsOnly: false, missing: false, label: '沿用正文当前预设', error: '' };
@@ -1901,14 +1973,15 @@ export function createWorkbenchUI({
         const critiqueTextEl = q('rw_diff_critique_text');
         const critiqueSumEl = q('rw_diff_critique_summary');
         const critiqueBadge = q('rw_diff_critique_badge');
-        const assocCritique = targetV?.revision?.critique || baseV?.revision?.critique || '';
+        const critiqueSource = targetV?.revision?.critique ? targetV : (baseV?.revision?.critique ? baseV : null);
+        const assocCritique = critiqueSource?.revision?.critique || '';
         const assocNotes = diffResult.targetNotes || diffResult.baseNotes || '';
         if (critiqueBox && critiqueTextEl) {
             if (assocCritique || assocNotes) {
                 critiqueBox.style.display = '';
                 const parts = [];
                 if (assocCritique) {
-                    parts.push(`【独立审稿模型批注（${targetV?.revision?.criticModel || '审稿模型'}）】\n${assocCritique}`);
+                    parts.push(`【独立审稿模型批注（${critiqueSource?.revision?.criticModel || '审稿模型'}）】\n${assocCritique}`);
                 }
                 if (assocNotes) {
                     parts.push(`【正文前附带分析块 (<pre> / <thinking>)】\n${assocNotes}`);
@@ -1944,7 +2017,8 @@ export function createWorkbenchUI({
         const labBtn = q('rw_diff_send_lab_btn');
 
         diffState.aiAbort?.abort();
-        diffState.aiAbort = new AbortController();
+        const ctrl = new AbortController();
+        diffState.aiAbort = ctrl;
 
         if (runBtn) { runBtn.disabled = true; runBtn.textContent = 'AI 正在深度比对…'; }
         if (abortBtn) abortBtn.style.display = '';
@@ -1967,11 +2041,13 @@ export function createWorkbenchUI({
                 feedbackUsed: targetV.revision?.feedbackUsed || composedFeedback(getSettings()).text,
                 critiqueUsed: targetV.revision?.critique || '',
                 customFocus: q('rw_diff_ai_focus')?.value || '',
-                signal: diffState.aiAbort.signal,
+                signal: ctrl.signal,
                 onProgress: msg => {
+                    if (disposed || diffState.aiAbort !== ctrl) return;
                     if (outEl) outEl.innerHTML = `<div class="rw-empty">${escapeHtml(msg)}</div>`;
                 },
             });
+            if (disposed || diffState.aiAbort !== ctrl) return;
             diffState.lastReport = res;
             if (outEl) {
                 const winnerCls = res.positionBiasDetected
@@ -1992,12 +2068,15 @@ export function createWorkbenchUI({
             if (applyBtn && res.nextAdvice) applyBtn.style.display = '';
             if (labBtn) labBtn.style.display = '';
         } catch (err) {
+            if (disposed || diffState.aiAbort !== ctrl) return;
             if (outEl) outEl.innerHTML = `<div class="rw-empty" style="color:var(--rw-danger);">AI 对比失败：${escapeHtml(err.message)}</div>`;
             globalThis.toastr?.error(`AI 对比失败：${err.message}`);
         } finally {
-            diffState.aiAbort = null;
-            if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'AI 深度对比这两版'; }
-            if (abortBtn) abortBtn.style.display = 'none';
+            if (diffState.aiAbort === ctrl) {
+                diffState.aiAbort = null;
+                if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'AI 深度对比这两版'; }
+                if (abortBtn) abortBtn.style.display = 'none';
+            }
         }
     }
 
@@ -2131,7 +2210,8 @@ export function createWorkbenchUI({
         const resultCard = q('rw_lab_result_card');
 
         labState.abort?.abort();
-        labState.abort = new AbortController();
+        const ctrl = new AbortController();
+        labState.abort = ctrl;
         if (runBtn) { runBtn.disabled = true; runBtn.textContent = 'AI 正在诊断并优化提示词…'; }
         if (abortBtn) abortBtn.style.display = '';
 
@@ -2145,8 +2225,9 @@ export function createWorkbenchUI({
                 comparisonReport: report,
                 userComplaints: complaints,
                 diffDigest: diffState.lastDigest || '',
-                signal: labState.abort.signal,
+                signal: ctrl.signal,
             });
+            if (disposed || labState.abort !== ctrl) return;
             labState.originalText = current.content;
             labState.diagnosis = res.diagnosis;
             labState.optimizedText = res.optimizedPrompt;
@@ -2171,11 +2252,14 @@ export function createWorkbenchUI({
             }
             globalThis.toastr?.success(`提示词优化草案已生成 (${formatDuration(res.elapsedMs)})`);
         } catch (err) {
+            if (disposed || labState.abort !== ctrl) return;
             globalThis.toastr?.error(`提示词优化失败：${err.message}`);
         } finally {
-            labState.abort = null;
-            if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'AI 生成改进版提示词'; }
-            if (abortBtn) abortBtn.style.display = 'none';
+            if (labState.abort === ctrl) {
+                labState.abort = null;
+                if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'AI 生成改进版提示词'; }
+                if (abortBtn) abortBtn.style.display = 'none';
+            }
         }
     }
 
@@ -2194,6 +2278,7 @@ export function createWorkbenchUI({
             const created = normalizeEntry({
                 ...(origEntry ? structuredClone(origEntry) : {}),
                 id: entryId(),
+                builtinKey: undefined,
                 name: `${current.name}（AI迭代版）`,
                 content: nextText,
                 enabled: true,
@@ -2737,7 +2822,8 @@ export function createWorkbenchUI({
         const bindCriticCustom = (id, key, isNum = false) => {
             on(id, 'input', e => {
                 const raw = e.target.value;
-                const val = isNum ? (raw === '' ? '' : Number(raw)) : raw;
+                const num = Number(raw);
+                const val = isNum ? (raw === '' ? '' : (Number.isFinite(num) ? num : '')) : raw;
                 getSettings().critic.customApi[key] = val;
                 if (key === 'maxTokens') getSettings().critic.maxTokens = val;
                 if (key === 'timeoutSec') getSettings().critic.timeoutSec = val;
@@ -2874,6 +2960,12 @@ export function createWorkbenchUI({
         });
 
         // Rewriter routing
+        on('rw_rewriter_api_mode', 'change', e => {
+            const nextMode = e.target.value === 'custom_openai' ? 'custom_openai' : 'connection_profile';
+            onRoute({ rewriterApiMode: nextMode });
+            renderModelsTab();
+            renderOverview();
+        });
         on('rw_rewriter_profile', 'change', e => {
             onRoute({ profileId: e.target.value });
             renderModelsTab();
@@ -2887,6 +2979,114 @@ export function createWorkbenchUI({
             if (e.target.value !== trimmed) e.target.value = trimmed;
             onRoute({ model: trimmed });
             updateRewriterRouteHint();
+        });
+        on('rw_rewriter_custom_key_vis', 'click', () => {
+            const inp = q('rw_rewriter_custom_key');
+            const btn = q('rw_rewriter_custom_key_vis');
+            if (!inp) return;
+            const show = inp.type === 'password';
+            inp.type = show ? 'text' : 'password';
+            if (btn) btn.innerHTML = show ? ICONS.eyeOff : ICONS.eye;
+        });
+        const bindRewriterCustom = (id, key) => {
+            on(id, 'input', e => {
+                const cfg = getSettings();
+                if (!cfg.rewriterCustomApi || typeof cfg.rewriterCustomApi !== 'object') {
+                    cfg.rewriterCustomApi = { url: '', key: '', model: '', reasoningEffort: '' };
+                }
+                cfg.rewriterCustomApi[key] = e.target.value;
+                saveSettings();
+                updateRewriterRouteHint();
+                renderOverview();
+            });
+        };
+        bindRewriterCustom('rw_rewriter_custom_url', 'url');
+        bindRewriterCustom('rw_rewriter_custom_key', 'key');
+        bindRewriterCustom('rw_rewriter_custom_model', 'model');
+        on('rw_rewriter_custom_model', 'change', e => {
+            const trimmed = e.target.value.trim();
+            if (e.target.value !== trimmed) e.target.value = trimmed;
+            const cfg = getSettings();
+            if (!cfg.rewriterCustomApi || typeof cfg.rewriterCustomApi !== 'object') {
+                cfg.rewriterCustomApi = { url: '', key: '', model: '', reasoningEffort: '' };
+            }
+            cfg.rewriterCustomApi.model = trimmed;
+            saveSettings();
+            updateRewriterRouteHint();
+            renderOverview();
+        });
+        on('rw_rewriter_custom_effort', 'change', e => {
+            const cfg = getSettings();
+            if (!cfg.rewriterCustomApi || typeof cfg.rewriterCustomApi !== 'object') {
+                cfg.rewriterCustomApi = { url: '', key: '', model: '', reasoningEffort: '' };
+            }
+            cfg.rewriterCustomApi.reasoningEffort = e.target.value;
+            saveSettings();
+        });
+        on('rw_rewriter_copy_critic_btn', 'click', () => {
+            const cfg = getSettings();
+            const srcUrl = String(cfg.critic?.customApi?.url || '');
+            const srcKey = String(cfg.critic?.customApi?.key || '');
+            if (!srcUrl.trim() && !srcKey.trim()) {
+                globalThis.toastr?.info('阶段 1 审稿模型尚未填写自定义 API 的 URL 或 Key。');
+                return;
+            }
+            if (!cfg.rewriterCustomApi || typeof cfg.rewriterCustomApi !== 'object') {
+                cfg.rewriterCustomApi = { url: '', key: '', model: '', reasoningEffort: '' };
+            }
+            cfg.rewriterCustomApi.url = srcUrl;
+            cfg.rewriterCustomApi.key = srcKey;
+            saveSettings();
+            setInputValueSafe('rw_rewriter_custom_url', srcUrl, { force: true });
+            setInputValueSafe('rw_rewriter_custom_key', srcKey, { force: true });
+            updateRewriterRouteHint();
+            renderOverview();
+            globalThis.toastr?.success('已复制审稿模型的 API Base URL 与 Key。');
+        });
+        on('rw_rewriter_custom_fetch_btn', 'click', async e => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            btn.textContent = '拉取中…';
+            try {
+                const models = await onRefreshModels();
+                const dl = q('rw_rewriter_custom_model_datalist');
+                if (dl) {
+                    const html = (models || []).map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`).join('');
+                    dl.innerHTML = html;
+                    dl.dataset.optSig = html;
+                }
+                renderModelsTab();
+                globalThis.toastr?.success(`成功拉取 ${(models || []).length} 个重写可用模型`);
+            } catch (err) {
+                globalThis.toastr?.error(err.message);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '拉取模型';
+            }
+        });
+        on('rw_rewriter_test_btn', 'click', async e => {
+            const btn = e.currentTarget;
+            btn.disabled = true;
+            btn.textContent = '测试中…';
+            try {
+                const cfg = getSettings();
+                const res = await testAuxConnection({
+                    apiMode: 'custom_openai',
+                    maxTokens: 64,
+                    timeoutSec: 30,
+                    customApi: {
+                        ...(cfg.rewriterCustomApi || {}),
+                        temperature: 0.2,
+                        stream: false,
+                    },
+                }, '重写模型连通测试');
+                globalThis.toastr?.success(`重写模型连通成功 (${formatDuration(res.elapsedMs)})：${res.preview}`);
+            } catch (err) {
+                globalThis.toastr?.error(`重写模型测试失败：${err.message}`);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '测试重写模型连通';
+            }
         });
         on('rw_rewriter_preset', 'change', e => {
             onPresetRoute?.({ rewriterPreset: e.target.value });
@@ -3059,9 +3259,18 @@ export function createWorkbenchUI({
             getSettings().analyzer.customApi.temperature = Number.isFinite(num) ? num : 0.4;
             saveSettings();
         });
+        on('rw_analyzer_key_vis', 'click', () => {
+            const inp = q('rw_analyzer_key');
+            const btn = q('rw_analyzer_key_vis');
+            if (!inp) return;
+            const show = inp.type === 'password';
+            inp.type = show ? 'text' : 'password';
+            if (btn) btn.innerHTML = show ? ICONS.eyeOff : ICONS.eye;
+        });
         on('rw_analyzer_fetch_btn', 'click', async e => {
             const btn = e.currentTarget;
             btn.disabled = true;
+            btn.textContent = '拉取中…';
             try {
                 const a = getSettings().analyzer.customApi;
                 const models = await fetchAuxCustomModels({ url: a.url, key: a.key });
@@ -3072,6 +3281,7 @@ export function createWorkbenchUI({
                 globalThis.toastr?.error(err.message);
             } finally {
                 btn.disabled = false;
+                btn.textContent = '拉取模型';
             }
         });
         on('rw_analyzer_test_btn', 'click', async e => {
@@ -3105,7 +3315,13 @@ export function createWorkbenchUI({
             renderDiffTab();
         });
         on('rw_diff_swap_btn', 'click', () => {
-            [diffState.baseSwipe, diffState.targetSwipe] = [diffState.targetSwipe, diffState.baseSwipe];
+            const baseVal = q('rw_diff_base')?.value;
+            const targetVal = q('rw_diff_target')?.value;
+            const curBase = baseVal !== undefined && baseVal !== '' ? Number(baseVal) : diffState.baseSwipe;
+            const curTarget = targetVal !== undefined && targetVal !== '' ? Number(targetVal) : diffState.targetSwipe;
+            if (!Number.isFinite(curBase) || !Number.isFinite(curTarget)) return;
+            diffState.baseSwipe = curTarget;
+            diffState.targetSwipe = curBase;
             renderDiffTab();
         });
         q('rw_diff_view_seg')?.querySelectorAll('.rw-seg-btn').forEach(btn => {
@@ -3212,13 +3428,17 @@ export function createWorkbenchUI({
                 if (!list.length) throw new Error('JSON 中未找到有效的 entries 数组');
                 const cfg = getSettings();
                 const fallbackScope = libScopeFilter === 'dual' ? 'dual' : 'unified';
+                let imported = 0;
                 for (const raw of list) {
-                    const normalized = normalizeEntry({ scope: fallbackScope, ...raw, id: entryId() });
+                    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+                    const normalized = normalizeEntry({ scope: fallbackScope, ...raw, id: entryId(), builtinKey: undefined });
                     cfg.feedbackEntries.push(normalized);
+                    imported++;
                 }
+                if (!imported) throw new Error('JSON 中未找到可导入的有效意见条目');
                 onLibraryChange?.();
                 renderLibraryTab();
-                globalThis.toastr?.success(`成功追加导入 ${list.length} 条修改意见`);
+                globalThis.toastr?.success(`成功追加导入 ${imported} 条修改意见`);
             } catch (err) {
                 globalThis.toastr?.error(`导入失败：${err.message}`);
             }
@@ -3240,7 +3460,7 @@ export function createWorkbenchUI({
         on('rw_lib_dup_btn', 'click', () => {
             const cur = getSelectedEntry();
             if (!cur) return;
-            const copy = normalizeEntry({ ...structuredClone(cur), id: entryId(), name: `${cur.name}（副本）` });
+            const copy = normalizeEntry({ ...structuredClone(cur), id: entryId(), builtinKey: undefined, name: `${cur.name}（副本）` });
             getSettings().feedbackEntries.push(copy);
             selectedLibId = copy.id;
             onLibraryChange?.();
@@ -3256,7 +3476,7 @@ export function createWorkbenchUI({
             renderLibraryTab();
         });
         on('rw_lib_name', 'input', e => { const cur = getSelectedEntry(); if (cur) { cur.name = e.target.value; onLibraryChange?.(); renderLibraryTab(); } });
-        on('rw_lib_order', 'input', e => { const cur = getSelectedEntry(); if (cur) { cur.order = Math.trunc(Number(e.target.value) || 0); onLibraryChange?.(); renderLibraryTab(); } });
+        on('rw_lib_order', 'input', e => { const cur = getSelectedEntry(); if (cur) { cur.order = Math.max(-9999, Math.min(9999, Math.trunc(Number(e.target.value) || 0))); onLibraryChange?.(); renderLibraryTab(); } });
         on('rw_lib_scope', 'change', e => {
             const cur = getSelectedEntry();
             if (cur) {
@@ -3915,7 +4135,7 @@ export function createWorkbenchUI({
         if (disposed || getSettings().ui?.beautifyPrePlan === false) return;
         const chat = document.getElementById('chat');
         if (!chat) return;
-        const isGenerating = document.body?.dataset?.generating === 'true';
+        const isGenerating = document.body?.dataset?.generating === 'true' || Boolean(shown?.busy);
         const RICH_PRE_CHILD_SEL = 'code, div, table, form, input, button, select, textarea, iframe, style, script, svg, canvas, img, video, audio, details, summary, nav, section, article, aside';
         const STATUS_CONTAINER_SEL = '[class*="status"], [id*="status"], [class*="hud"], [class*="mvu"], [class*="bbs"], [data-mvu], [data-bbs]';
 
@@ -4058,10 +4278,42 @@ export function createWorkbenchUI({
         isOpen = false;
     }
 
+    function onContextChanged() {
+        diffState.aiAbort?.abort();
+        diffState.aiAbort = null;
+        labState.abort?.abort();
+        labState.abort = null;
+        diffState.floorIndex = null;
+        diffState.baseSwipe = 0;
+        diffState.targetSwipe = null;
+        diffState.lastDiff = null;
+        diffState.lastReport = null;
+        diffState.lastDigest = '';
+        const aiRunBtn = q('rw_diff_ai_run_btn');
+        if (aiRunBtn) { aiRunBtn.disabled = false; aiRunBtn.textContent = 'AI 深度对比这两版'; }
+        const aiAbortBtn = q('rw_diff_ai_abort_btn');
+        if (aiAbortBtn) aiAbortBtn.style.display = 'none';
+        const outEl = q('rw_diff_ai_output');
+        if (outEl) outEl.innerHTML = '<div class="rw-empty">选好要对比的两版正文后，点击上方「AI 深度对比这两版」即可获得深度评析。</div>';
+        const applyBtn = q('rw_diff_apply_advice_btn');
+        if (applyBtn) applyBtn.style.display = 'none';
+        const labBtn = q('rw_diff_send_lab_btn');
+        if (labBtn) labBtn.style.display = 'none';
+        const labRunBtn = q('rw_lab_run_btn');
+        if (labRunBtn) { labRunBtn.disabled = false; labRunBtn.textContent = 'AI 生成改进版提示词'; }
+        const labAbortBtn = q('rw_lab_abort_btn');
+        if (labAbortBtn) labAbortBtn.style.display = 'none';
+        if (isOpen) {
+            if (activeTab === 'diff') renderDiffTab();
+            else if (activeTab === 'history') renderHistoryTab();
+        }
+    }
+
     return {
         install,
         sync,
         refresh,
+        onContextChanged,
         openWorkbench,
         closeWorkbench,
         confirmCritique,

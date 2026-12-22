@@ -44,6 +44,7 @@ import {
     normalizeRewriterPromptSettings,
 } from './src/rewriter-prompt.js';
 import { createPresetRouting } from './src/preset-routing.js';
+import { createRewriterRouting, normalizeRewriterCustomApi } from './src/rewriter-custom-routing.js';
 import { describeAuxConfig } from './src/aux-api.js';
 import {
     DEFAULT_FEEDBACK,
@@ -71,7 +72,8 @@ let status = '等待下一次生成';
 const subscriptions = [];
 const registeredCommands = [];
 const quickDrafts = new Map();
-const routing = createModelRouting();
+const baseRouting = createModelRouting();
+const routing = createRewriterRouting({ baseRouting, getContext });
 const presetRouting = createPresetRouting({
     getContext,
     getPresetManager,
@@ -124,6 +126,21 @@ export function normalizeSettings(raw) {
     if (typeof target.model !== 'string') { target.model = ''; changed = true; }
     if (typeof target.rewriterPreset !== 'string') { target.rewriterPreset = ''; changed = true; }
     if (typeof target.rewriterPresetPromptsOnly !== 'boolean') { target.rewriterPresetPromptsOnly = false; changed = true; }
+    if (target.rewriterApiMode !== 'connection_profile' && target.rewriterApiMode !== 'custom_openai') {
+        target.rewriterApiMode = 'connection_profile';
+        changed = true;
+    }
+    const normCustomRw = normalizeRewriterCustomApi(target.rewriterCustomApi);
+    if (!target.rewriterCustomApi || typeof target.rewriterCustomApi !== 'object'
+        || JSON.stringify(normCustomRw) !== JSON.stringify({
+            url: target.rewriterCustomApi.url,
+            key: target.rewriterCustomApi.key,
+            model: target.rewriterCustomApi.model,
+            reasoningEffort: target.rewriterCustomApi.reasoningEffort,
+        })) {
+        target.rewriterCustomApi = normCustomRw;
+        changed = true;
+    }
 
     if (ensureFeedbackLibrary(target, target.feedback === DEFAULT_FEEDBACK ? DEFAULT_FEEDBACK_NAME : undefined)) {
         changed = true;
@@ -1127,8 +1144,8 @@ async function rewrite(attempt, automatic = true, notice = null, options = {}) {
         if (job.cancelled) ui?.cancelActiveDialog?.();
         clearInplacePrompts(job);
         clearRewriterExtraPrompts(getContext(), job);
-        job.presetRoute?.release();
         job.route?.release();
+        job.presetRoute?.release();
         job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
         showStaging();
         if (running === job) running = null;
@@ -1547,6 +1564,7 @@ export function enable() {
                 running.timing.finishedAt ??= Date.now();
             }
             setStatus('上下文已切换，等待下一次生成');
+            if (type === events.CHAT_CHANGED) ui?.onContextChanged?.();
             ui?.sync();
             void recoverInterrupted();
         });
@@ -1602,8 +1620,8 @@ export function disable() {
         ui?.cancelActiveDialog?.();
         clearInplacePrompts(job);
         clearRewriterExtraPrompts(getContext(), job);
-        job.presetRoute?.release();
         job.route?.release();
+        job.presetRoute?.release();
         if (job.generating) getContext().stopGeneration();
     }
     const ctx = getContext();
