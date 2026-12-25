@@ -46,6 +46,7 @@ import {
 import { createPresetRouting } from './src/preset-routing.js';
 import { createRewriterRouting, normalizeRewriterCustomApi } from './src/rewriter-custom-routing.js';
 import { describeAuxConfig } from './src/aux-api.js';
+import { normalizeChatBarMode } from './src/ui-helpers.js';
 import {
     DEFAULT_FEEDBACK,
     DEFAULT_FEEDBACK_NAME,
@@ -258,12 +259,18 @@ export function normalizeSettings(raw) {
         orbPosMobile: null,
         autoCheckUpdate: true,
         beautifyPrePlan: true,
+        chatBarMode: 'expanded',
     };
     for (const [k, v] of Object.entries(uiDefaults)) {
         if (target.ui[k] === undefined) { target.ui[k] = v; changed = true; }
     }
     if (target.ui.experienceMode !== 'easy' && target.ui.experienceMode !== 'pro') {
         target.ui.experienceMode = 'pro';
+        changed = true;
+    }
+    const normChatBarMode = normalizeChatBarMode(target.ui.chatBarMode);
+    if (target.ui.chatBarMode !== normChatBarMode) {
+        target.ui.chatBarMode = normChatBarMode;
         changed = true;
     }
     // Migrate legacy v4.0-alpha theme names to Editorial Ink themes

@@ -15,7 +15,7 @@ registerHooks({
 });
 
 import { computeTextDiff, extractProse, summarizeChangesForAI, tokenizeText } from '../src/diff-engine.js';
-import { escapeHtml, normalizeExperienceMode, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
+import { escapeHtml, normalizeChatBarMode, normalizeExperienceMode, parseRewritePlanBlock, renderDiffHtml, renderRewritePlanMarkdown, renderSimpleMarkdown } from '../src/ui-helpers.js';
 const {
     findTurnUserInput,
     gatherCriticContext,
@@ -1720,5 +1720,34 @@ await (async () => {
     console.log('  [PASS] v5.3.1 deep-audit fixes (preflight, reasoning_effort, external profile switch, key trim, bold scores)');
     passed++;
 })();
+
+console.log('\n21) v5.3.2 Chat Bottom Bar Collapse / Hide Tests');
+test('chatBarMode normalizes safely and UI/CSS/index contracts hold for expanded/collapsed/hidden', () => {
+    assert.equal(normalizeChatBarMode('expanded'), 'expanded');
+    assert.equal(normalizeChatBarMode('collapsed'), 'collapsed');
+    assert.equal(normalizeChatBarMode('hidden'), 'hidden');
+    assert.equal(normalizeChatBarMode(undefined), 'expanded');
+    assert.equal(normalizeChatBarMode('unknown'), 'expanded');
+
+    const idxJs = fs.readFileSync(path.join(rootDir, 'index.js'), 'utf8');
+    const css = fs.readFileSync(path.join(rootDir, 'style.css'), 'utf8');
+    const wbJs = fs.readFileSync(path.join(rootDir, 'src/workbench-ui.js'), 'utf8');
+
+    assert.ok(idxJs.includes("chatBarMode: 'expanded'"));
+    assert.ok(idxJs.includes('normalizeChatBarMode(target.ui.chatBarMode)'));
+
+    assert.ok(css.includes('.auto-rewrite-footer.is-collapsed'));
+    assert.ok(css.includes('.auto-rewrite-collapsed-row[hidden]'));
+    assert.ok(css.includes('.auto-rewrite-collapse-pill'));
+    assert.ok(css.includes('.auto-rewrite-collapse-btn'));
+
+    assert.ok(wbJs.includes('id="rw_ui_chat_bar_mode"'));
+    assert.ok(wbJs.includes('id="rw_easy_chat_bar_mode"'));
+    assert.ok(wbJs.includes('data-bar-expand'));
+    assert.ok(wbJs.includes('data-bar-collapse'));
+    assert.ok(wbJs.includes("if (barMode === 'hidden')"));
+    assert.ok(wbJs.includes("v.stage === 'critique' || barMode === 'hidden'"));
+    assert.ok(!wbJs.includes('scrollIntoView('));
+});
 
 console.log(`\nAll ${passed} tests passed!`);

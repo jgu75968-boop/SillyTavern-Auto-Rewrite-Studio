@@ -26,6 +26,7 @@ import {
     escapeHtml,
     formatDuration,
     formatTimeShort,
+    normalizeChatBarMode,
     normalizeExperienceMode,
     parseRewritePlanBlock,
     renderDiffHtml,
@@ -233,6 +234,14 @@ function renderWorkbenchMarkup() {
                   ${makeSwitchRow('rw_easy_skip_cot_toggle', '重写时跳过原预设思维链 / 草稿本（防重复输出）', '只对重写阶段生效，不影响首轮正常对话；避免重写再吐一遍 <thinking>')}
                   <div id="rw_easy_so_wrap" style="display:none;">
                     ${makeSwitchRow('rw_easy_so_toggle', '故事神谕：跳过初稿，仅在重写（二版）出稿时自动诊断', '保持故事神谕勾选「每条新回复自动诊断」即可，出初稿自动静默跳过、不用手动取消，二版落地再诊断一次')}
+                  </div>
+                  <div class="rw-field">
+                    <label for="rw_easy_chat_bar_mode">聊天消息底部工具栏显示</label>
+                    <select id="rw_easy_chat_bar_mode" class="rw-select">
+                      <option value="expanded">完整展开（默认 · 消息底部显示全部重写按钮）</option>
+                      <option value="collapsed">折叠收纳（仅留极简「校」胶囊，点一下展开）</option>
+                      <option value="hidden">完全隐藏（消息底部零占位，从悬浮球 / 扩展菜单进入）</option>
+                    </select>
                   </div>
                 </div>
               </div>
@@ -982,6 +991,14 @@ function renderWorkbenchMarkup() {
                   <option value="ivory">宣纸清样 · Ivory Proof（月白宣纸 × 墨黑 × 朱砂批注）</option>
                 </select>
               </div>
+              <div class="rw-field">
+                <label for="rw_ui_chat_bar_mode">聊天消息底部工具栏显示</label>
+                <select id="rw_ui_chat_bar_mode" class="rw-select">
+                  <option value="expanded">完整展开（默认 · 消息底部显示全部重写按钮）</option>
+                  <option value="collapsed">折叠收纳（仅留极简「校」胶囊，点一下展开）</option>
+                  <option value="hidden">完全隐藏（消息底部零占位，从悬浮球 / 扩展菜单进入）</option>
+                </select>
+              </div>
               ${makeSwitchRow('rw_ui_orb', '显示可自由拖动的「校」印悬浮球（推荐）', '按住可拖动到屏幕任意位置并自动记忆坐标，轻点打开工作台')}
               ${makeSwitchRow('rw_ui_beautify_pre', '内置美化 <pre> 重写规划折叠卡（推荐，无需额外正则）', '直接把正文里的 <pre> 规划块折叠成「墨韵校样」卡片，自动从绘绘绘绘草稿本等预设折叠卡中剥离，不吞正文、全历史楼层生效')}
               ${makeSwitchRow('rw_ui_topbar', '同时在酒馆顶部设置栏显示羽毛笔图标（可选）', '默认关闭，开启后也可从顶栏打开工作台')}
@@ -1061,6 +1078,7 @@ export function createWorkbenchUI({
     let frame = null;
     let inlineNetworkLabel = null;
     let wasBusy = false;
+    let tempExpandedFloorKey = '';
 
     // Diff & AI Analyzer state
     let diffState = {
@@ -1528,6 +1546,9 @@ export function createWorkbenchUI({
         if (easySoWrap) easySoWrap.style.display = (soStatus.loaded || cfg.deferStoryOracleDiagnose) ? '' : 'none';
         const easySoToggle = q('rw_easy_so_toggle');
         if (easySoToggle) easySoToggle.checked = Boolean(cfg.deferStoryOracleDiagnose);
+        const easyBarMode = q('rw_easy_chat_bar_mode');
+        const barMode = normalizeChatBarMode(cfg.ui?.chatBarMode);
+        if (easyBarMode && easyBarMode.value !== barMode) easyBarMode.value = barMode;
         const easyStatus = q('rw_easy_status_line');
         if (easyStatus) easyStatus.textContent = `当前状态：${v.status}`;
         const easyNoFb = q('rw_easy_no_feedback_warn');
@@ -2489,6 +2510,9 @@ export function createWorkbenchUI({
         const orbChk = q('rw_ui_orb'); if (orbChk) orbChk.checked = cfg.ui.showFloatingOrb !== false;
         const preChk = q('rw_ui_beautify_pre'); if (preChk) preChk.checked = cfg.ui.beautifyPrePlan !== false;
         const updChk = q('rw_ui_auto_update'); if (updChk) updChk.checked = cfg.ui.autoCheckUpdate !== false;
+        const barModeSel = q('rw_ui_chat_bar_mode');
+        const barMode = normalizeChatBarMode(cfg.ui?.chatBarMode);
+        if (barModeSel && barModeSel.value !== barMode) barModeSel.value = barMode;
         applyTheme(cfg.ui.theme);
         renderUpdateBadge();
 
@@ -2630,6 +2654,21 @@ export function createWorkbenchUI({
             saveSettings();
             applyTheme(e.target.value);
         });
+        const setChatBarMode = nextMode => {
+            const mode = normalizeChatBarMode(nextMode);
+            const cfg = getSettings();
+            cfg.ui.chatBarMode = mode;
+            tempExpandedFloorKey = '';
+            saveSettings();
+            const proSel = q('rw_ui_chat_bar_mode');
+            const easySel = q('rw_easy_chat_bar_mode');
+            if (proSel && proSel.value !== mode) proSel.value = mode;
+            if (easySel && easySel.value !== mode) easySel.value = mode;
+            sync();
+            refresh();
+        };
+        on('rw_ui_chat_bar_mode', 'change', e => setChatBarMode(e.target.value));
+        on('rw_easy_chat_bar_mode', 'change', e => setChatBarMode(e.target.value));
         on('rw_ui_topbar', 'change', e => {
             getSettings().ui.showTopbarButton = e.target.checked;
             saveSettings();
@@ -3688,13 +3727,14 @@ export function createWorkbenchUI({
         const libBadge = q('rw_badge_lib');
         if (libBadge) libBadge.textContent = String(composedFeedback(cfg).entries.length);
 
-        // Progress capsule for independent critic stage
+        // Progress capsule for independent critic stage, or fallback when bottom bar is hidden
+        const barMode = normalizeChatBarMode(cfg.ui?.chatBarMode);
         const prog = q('rw_progress');
         const progText = q('rw_progress_text');
         if (prog && progText) {
-            const showCritique = v.busy && v.stage === 'critique';
-            prog.style.display = showCritique ? 'flex' : 'none';
-            if (showCritique) progText.textContent = v.status || '正在执行独立审稿…';
+            const showProg = v.busy && (v.stage === 'critique' || barMode === 'hidden');
+            prog.style.display = showProg ? 'flex' : 'none';
+            if (showProg) progText.textContent = v.status || (v.stage === 'critique' ? '正在执行独立审稿…' : '正在重写正文…');
         }
     }
 
@@ -3756,11 +3796,29 @@ export function createWorkbenchUI({
     }
 
     // ========== COMPACT CHAT MESSAGE BOTTOM BAR ==========
+    function currentBarFloorKey(viewState) {
+        const reply = viewState?.reply;
+        return reply ? `${reply.key}::${reply.index}` : '';
+    }
+
     function makeBar() {
         const root = document.createElement('div');
         root.className = 'auto-rewrite-footer';
         root.innerHTML = `
-          <div class="auto-rewrite-bar-row">
+          <div class="auto-rewrite-collapsed-row" data-collapsed-row hidden>
+            <button type="button" class="auto-rewrite-btn auto-rewrite-collapse-pill" data-bar-expand title="展开正文重写工具栏">
+              <span class="auto-rewrite-pill-seal">校</span>
+              <span data-collapsed-label>审校工具</span>
+              <span class="auto-rewrite-pill-dot" data-collapsed-dot hidden></span>
+              <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+            </button>
+            <span class="auto-rewrite-meta" data-collapsed-meta hidden>
+              <span class="auto-rewrite-indicator" data-collapsed-indicator hidden></span>
+              <span data-collapsed-caption></span>
+              <span data-collapsed-time hidden></span>
+            </span>
+          </div>
+          <div class="auto-rewrite-bar-row" data-expanded-row>
             <button type="button" class="auto-rewrite-btn is-reuse" data-reuse-rewrite hidden title="跳过阶段 1 独立审稿，直接复用已保存的审稿意见执行阶段 2 重写"><i class="fa-solid fa-bolt"></i><span>复用审稿重写</span></button>
             <button type="button" class="auto-rewrite-btn is-primary" data-rewrite><i class="fa-solid fa-pen-nib"></i><span>重写正文</span></button>
             <button type="button" class="auto-rewrite-btn" data-view-critique hidden title="查看、编辑或清除本楼已保存的独立审稿意见"><i class="fa-solid fa-file-lines"></i><span>审稿单</span></button>
@@ -3770,6 +3828,7 @@ export function createWorkbenchUI({
             <span class="auto-rewrite-mode-badge" data-mode-badge title="点击进入流水线与模型配置">一体化</span>
             <label class="auto-rewrite-auto-label" title="开启后每轮新回复自动重写"><input type="checkbox" data-auto /><span>自动重写</span></label>
             <button type="button" class="auto-rewrite-btn" data-studio title="打开正文重写独立工作台"><i class="fa-solid fa-sliders"></i><span>工作台</span></button>
+            <button type="button" class="auto-rewrite-btn auto-rewrite-collapse-btn" data-bar-collapse title="折叠底部工具栏（也可在工作台外观设为完全隐藏）"><i class="fa-solid fa-chevron-up" aria-hidden="true"></i><span>收起</span></button>
             <span class="auto-rewrite-meta" data-meta hidden>
               <span class="auto-rewrite-indicator" data-indicator hidden></span>
               <span data-caption></span>
@@ -3788,6 +3847,25 @@ export function createWorkbenchUI({
             quickInput.style.height = `${Math.min(quickInput.scrollHeight + 2, 96)}px`;
         };
 
+        root.querySelector('[data-bar-expand]').addEventListener('click', () => {
+            tempExpandedFloorKey = currentBarFloorKey(shown);
+            renderBar();
+        });
+        root.querySelector('[data-bar-collapse]').addEventListener('click', () => {
+            const cfg = getSettings();
+            const curMode = normalizeChatBarMode(cfg.ui?.chatBarMode);
+            if (curMode === 'collapsed') {
+                tempExpandedFloorKey = '';
+                renderBar();
+                return;
+            }
+            cfg.ui.chatBarMode = 'collapsed';
+            tempExpandedFloorKey = '';
+            saveSettings();
+            sync();
+            renderBar();
+            globalThis.toastr?.info('已折叠消息底部栏（点「校」胶囊可随时展开，或在工作台外观中设为完全隐藏）', '墨韵审校');
+        });
         root.querySelector('[data-reuse-rewrite]').addEventListener('click', () => void onReuseCritiqueRewrite?.(shown?.reply));
         root.querySelector('[data-view-critique]').addEventListener('click', () => openSavedCritiqueDialog(shown?.reply, shown?.savedCritique));
         root.querySelector('[data-rewrite]').addEventListener('click', () => onRewrite(shown?.reply));
@@ -4021,6 +4099,19 @@ export function createWorkbenchUI({
         shown = v;
         syncEntryIndicators();
 
+        const cfg = getSettings();
+        const barMode = normalizeChatBarMode(cfg.ui?.chatBarMode);
+        if (barMode === 'hidden') {
+            bar?.remove();
+            inlineNetworkLabel?.classList.remove('auto-rewrite-inline-network');
+            inlineNetworkLabel = null;
+            wasBusy = v.busy;
+            if (v.busy && !clock) clock = setInterval(refresh, 1000);
+            if (!v.busy && clock) { clearInterval(clock); clock = null; }
+            if (!v.idle && !v.busy && !poll) poll = setTimeout(() => { poll = null; refresh(); }, 250);
+            return;
+        }
+
         const host = v.reply && document.querySelector(`#chat > .mes[mesid="${v.reply.index}"]`);
         const mountTarget = host?.querySelector('.mes_block') || host;
         if (bar?.parentElement && bar.parentElement !== mountTarget) bar.remove();
@@ -4041,12 +4132,55 @@ export function createWorkbenchUI({
             requestAnimationFrame(() => ensureBarVisible(true));
         }
 
-        const modeBadge = bar.querySelector('[data-mode-badge]');
         const isDual = v.pipelineMode === 'dual';
+        const hasSavedCritique = isDual && !v.busy && Boolean(v.savedCritique);
+        const quick = v.quick ?? { text: '', mode: 'append', open: false };
+        const hasQuickText = Boolean(quick.text.trim());
+        const caption = v.busy
+            ? (v.status || '正在重写…')
+            : v.waiting
+                ? '等待保存后自动重写…'
+                : v.blocker || (v.link?.original ? '原稿' : v.stopped ? '已停止，重写稿已保留' : v.link ? `第 ${v.reply.swipeId + 1}/${v.swipeCount} 版` : '');
+        const elapsed = v.timing && v.busy ? formatDuration(Date.now() - v.timing.rewriteStartedAt) : '';
+
+        const floorKey = currentBarFloorKey(v);
+        const isCollapsed = barMode === 'collapsed' && tempExpandedFloorKey !== floorKey;
+        bar.classList.toggle('is-collapsed', isCollapsed);
+        bar.querySelector('[data-collapsed-row]').hidden = !isCollapsed;
+        bar.querySelector('[data-expanded-row]').hidden = isCollapsed;
+
+        if (isCollapsed) {
+            bar.querySelector('[data-quick-box]').hidden = true;
+            const labelText = hasSavedCritique
+                ? '审校 · 可复用审稿'
+                : (v.link ? `审校 · 第 ${v.reply.swipeId + 1}/${v.swipeCount} 版` : '审校工具');
+            bar.querySelector('[data-collapsed-label]').textContent = labelText;
+            bar.querySelector('[data-collapsed-dot]').hidden = !(v.busy || hasSavedCritique || hasQuickText || cfg.auto);
+            const cCaption = (v.busy || v.waiting || Boolean(v.blocker)) ? caption : '';
+            bar.querySelector('[data-collapsed-meta]').hidden = !cCaption;
+            bar.querySelector('[data-collapsed-indicator]').hidden = (!v.busy && !v.waiting) || v.cancelled || v.stopping;
+            bar.querySelector('[data-collapsed-caption]').textContent = cCaption;
+            const cTime = bar.querySelector('[data-collapsed-time]');
+            cTime.hidden = !elapsed;
+            if (elapsed) cTime.textContent = elapsed;
+
+            if (v.busy && !clock) clock = setInterval(refresh, 1000);
+            if (!v.busy && clock) { clearInterval(clock); clock = null; }
+            if (!v.idle && !v.busy && !poll) poll = setTimeout(() => { poll = null; refresh(); }, 250);
+            return;
+        }
+
+        const collapseBtn = bar.querySelector('[data-bar-collapse]');
+        if (collapseBtn) {
+            collapseBtn.title = barMode === 'collapsed'
+                ? '收起回「校」极简胶囊'
+                : '折叠底部工具栏（也可在工作台外观设为完全隐藏）';
+        }
+
+        const modeBadge = bar.querySelector('[data-mode-badge]');
         modeBadge.textContent = isDual ? '双模型审校' : '一体化';
         modeBadge.classList.toggle('is-dual', isDual);
 
-        const hasSavedCritique = isDual && !v.busy && Boolean(v.savedCritique);
         const reuseBtn = bar.querySelector('[data-reuse-rewrite]');
         reuseBtn.hidden = !hasSavedCritique;
         reuseBtn.disabled = v.busy || v.waiting || !v.canRewrite;
@@ -4073,11 +4207,9 @@ export function createWorkbenchUI({
         jumpBtn.disabled = !v.busy && !v.idle;
         jumpBtn.querySelector('span').textContent = v.busy ? '版本' : (v.link?.label ?? '查看原稿');
 
-        bar.querySelector('[data-auto]').checked = getSettings().auto;
+        bar.querySelector('[data-auto]').checked = cfg.auto;
 
-        const quick = v.quick ?? { text: '', mode: 'append', open: false };
         const quickOpen = Boolean(quick.open) && !v.busy;
-        const hasQuickText = Boolean(quick.text.trim());
         const quickToggle = bar.querySelector('[data-quick-toggle]');
         quickToggle.hidden = v.busy;
         quickToggle.classList.toggle('is-active', quickOpen || hasQuickText);
@@ -4094,17 +4226,11 @@ export function createWorkbenchUI({
         const quickRunBtn = bar.querySelector('[data-quick-run]');
         quickRunBtn.disabled = v.busy || v.waiting || !v.canRewrite || (isReplace && !hasQuickText);
 
-        const caption = v.busy
-            ? (v.status || '正在重写…')
-            : v.waiting
-                ? '等待保存后自动重写…'
-                : v.blocker || (v.link?.original ? '原稿' : v.stopped ? '已停止，重写稿已保留' : v.link ? `第 ${v.reply.swipeId + 1}/${v.swipeCount} 版` : '');
         const meta = bar.querySelector('[data-meta]');
         meta.hidden = !caption;
         bar.querySelector('[data-indicator]').hidden = (!v.busy && !v.waiting) || v.cancelled || v.stopping;
         bar.querySelector('[data-caption]').textContent = caption;
         const timeEl = bar.querySelector('[data-time]');
-        const elapsed = v.timing && v.busy ? formatDuration(Date.now() - v.timing.rewriteStartedAt) : '';
         timeEl.hidden = !elapsed;
         if (elapsed) timeEl.textContent = elapsed;
 
@@ -4239,6 +4365,11 @@ export function createWorkbenchUI({
         applyExperienceMode(cfg.ui.experienceMode);
         syncOrbVisibility(cfg.ui.showFloatingOrb !== false);
         syncTopBarButton(Boolean(cfg.ui.showTopbarButton));
+        const barMode = normalizeChatBarMode(cfg.ui?.chatBarMode);
+        const proBarSel = q('rw_ui_chat_bar_mode');
+        const easyBarSel = q('rw_easy_chat_bar_mode');
+        if (proBarSel && proBarSel.value !== barMode) proBarSel.value = barMode;
+        if (easyBarSel && easyBarSel.value !== barMode) easyBarSel.value = barMode;
         syncEntryIndicators();
         if (isOpen) {
             if (activeTab === 'overview') renderOverview();
@@ -4332,6 +4463,7 @@ export function createWorkbenchUI({
     }
 
     function onContextChanged() {
+        tempExpandedFloorKey = '';
         diffState.aiAbort?.abort();
         diffState.aiAbort = null;
         labState.abort?.abort();

@@ -4,6 +4,13 @@ export function normalizeExperienceMode(mode) {
     return mode === 'easy' ? 'easy' : 'pro';
 }
 
+export const CHAT_BAR_MODES = ['expanded', 'collapsed', 'hidden'];
+
+export function normalizeChatBarMode(mode) {
+    if (mode === 'collapsed' || mode === 'hidden') return mode;
+    return 'expanded';
+}
+
 export function escapeHtml(str) {
     return String(str ?? '')
         .replace(/&/g, '&amp;')
